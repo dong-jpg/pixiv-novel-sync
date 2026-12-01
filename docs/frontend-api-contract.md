@@ -1135,3 +1135,8 @@ Frontend expects streams to terminate with `done` or `error`.
 3. 长任务建议统一 job shape：`job_id,status,message,progress,logs,started_at,finished_at`。
 4. AI SSE 必须保留 `delta/progress/metadata/done/error`。
 5. 图片仍需 `GET /proxy/image?url=...`，除非前端和后端共同迁移到新资源代理策略。
+## 审计整改新增状态字段（2026-11-30）
+
+首页统计保留 `feed_pending`，增加 `feed_discovery_pending`（历史新作页待续扫）与 `feed_last_complete_at`（两个范围最近一次完整扫描的较早时间，可空）。下载队列清空不改变发现状态。
+
+任务统计增加 `history_missing_bodies`（作者历史的持久正文缺口）、`deferred_unavailable`（尚未到复查时间的不可取章节）和 `oldest_body_check_days`（订阅归档内最旧正文复查年龄）；不再输出恒为零的 `boundary_pages`。客户端应容忍旧任务没有这些字段。

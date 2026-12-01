@@ -10,6 +10,11 @@ SERVICE_DIR=/etc/systemd/system
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+if systemctl is-active --quiet pixiv-novel-sync.timer || systemctl is-enabled --quiet pixiv-novel-sync.timer; then
+  echo '请先确认旧 timer 的任务已结束，停止并禁用 pixiv-novel-sync.timer，再安装独立 timer。' >&2
+  exit 1
+fi
+
 sudo useradd --system --home /opt/pixiv-novel-sync --shell /usr/sbin/nologin pixivsync 2>/dev/null || true
 sudo mkdir -p "$APP_DIR"
 sudo chown -R "$USER":"$USER" /opt/pixiv-novel-sync
@@ -34,7 +39,7 @@ cp -n config/config.yaml.example config/config.yaml || true
 # 服务以 pixivsync 运行，库和虚拟环境必须归它，否则写不了 data/。
 sudo chown -R pixivsync:pixivsync /opt/pixiv-novel-sync
 
-sudo cp deploy/systemd/pixiv-novel-sync.service "$SERVICE_DIR/"
-sudo cp deploy/systemd/pixiv-novel-sync.timer "$SERVICE_DIR/"
+sudo cp deploy/systemd/pixiv-novel-bookmarks.service "$SERVICE_DIR/"
+sudo cp deploy/systemd/pixiv-novel-bookmarks.timer "$SERVICE_DIR/"
 sudo systemctl daemon-reload
-sudo systemctl enable --now pixiv-novel-sync.timer
+sudo systemctl enable --now pixiv-novel-bookmarks.timer

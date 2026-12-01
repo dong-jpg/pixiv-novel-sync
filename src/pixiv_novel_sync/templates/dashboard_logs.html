@@ -120,7 +120,7 @@
             </td>
             <td class="px-5 py-3 whitespace-nowrap text-sm text-pixiv-gray hidden lg:table-cell">{{ formatDate(log.started_at) }}</td>
             <td class="px-5 py-3 whitespace-nowrap text-sm text-pixiv-gray hidden lg:table-cell">{{ formatDuration(log.duration_seconds) }}</td>
-            <td class="px-5 py-3 whitespace-nowrap text-xs font-medium" :class="resultClass(log)" :title="log.error_message || ''">{{ formatResult(log) }}</td>
+            <td class="task-log-result px-5 py-3 text-xs font-medium" :class="resultClass(log)" :title="log.error_message || ''">{{ formatResult(log) }}</td>
             <td class="px-5 py-3 whitespace-nowrap text-right">
               <button @click.stop="showDetail(log)" class="text-brand-500 hover:text-brand-600 font-medium text-sm transition-colors focus:outline-none">详情</button>
             </td>
@@ -273,6 +273,7 @@
       <!-- Stats -->
       <div v-if="selectedLog.stats" class="mb-6">
         <h3 class="text-xs font-medium text-pixiv-gray uppercase tracking-wider mb-3 pb-2 border-b border-gray-100">同步统计</h3>
+        <p class="text-sm text-pixiv-gray mb-3 break-words">{{ formatResult(selectedLog) }}</p>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div v-if="(selectedLog.stats.novels_synced ?? selectedLog.stats.novels) !== undefined" class="bg-gray-50 p-3 rounded-lg border border-gray-100">
             <div class="text-[11px] text-pixiv-gray uppercase font-medium tracking-wider mb-1">小说</div>
@@ -352,6 +353,12 @@
 
 {% block extra_scripts %}
 <style>
+  .task-log-result {
+    min-width: 15rem;
+    max-width: 20rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .custom-select {
     appearance: none;
     background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%236b7280' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
@@ -724,16 +731,22 @@
           const msg = log.error_message || '未知错误';
           return `失败: ${msg.substring(0, 20)}${msg.length > 20 ? '...' : ''}`;
         }
+        const s = log.stats || {};
+        const parts = [];
+        if (s.authors_verified_30d != null && s.users_total != null) parts.push(`近30天目录核验 ${s.authors_verified_30d}/${s.users_total} 位作者`);
+        if (s.authors_complete_at_last_scan != null && s.users_total != null) parts.push(`最近核验正文齐全 ${s.authors_complete_at_last_scan}/${s.users_total} 位作者`);
+        if (s.history_missing_bodies) parts.push(`正文待补 ${s.history_missing_bodies} 篇`);
+        if (s.series_detail_errors) parts.push(`${s.series_detail_errors} 个系列详情获取失败`);
         if (log.status === 'partial') {
           // 同步任务：熔断中止/本轮没跑完；AI 任务没有 stats，沿用原文案
           const reason = log.stats && log.stats.aborted_reason;
-          if (reason) return `中止: ${formatAbortReason(reason)}`;
-          if (log.stats && log.stats.incomplete) return '本轮未完成';
-          return '部分结果已保留';
+          if (reason) return [`中止: ${formatAbortReason(reason)}`, ...parts].join(', ');
+          if (s.incomplete) return ['本轮未完成', ...parts].join(', ');
+          return ['部分结果已保留', ...parts].join(', ');
         }
         if (log.stats) {
-          const s = log.stats;
-          const parts = [];
+          if (s.feed_backlog) parts.push('新作历史页待续扫');
+          if (s.oldest_body_check_days != null) parts.push(`最久未复查 ${s.oldest_body_check_days} 天`);
           if (s.skipped_reason === 'recommendation_backlog') return `待阅读 ${s.backlog} 条，本轮未检索`;
           if (s.authors_with_more_pages) parts.push(`${s.authors_with_more_pages} 位作者待续页`);
           if (s.novels_synced ?? s.novels) parts.push(`${s.novels_synced ?? s.novels}本`);

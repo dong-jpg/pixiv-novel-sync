@@ -4,7 +4,7 @@ Description=Run Pixiv novel bookmark sync every 30 minutes
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=30min
-Unit=pixiv-novel-sync.service
+Unit=pixiv-novel-bookmarks.service
 Persistent=true
 
 [Install]

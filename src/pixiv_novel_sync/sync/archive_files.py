@@ -8,6 +8,7 @@ import stat
 import tempfile
 
 from ..models import SourceRecord
+from ..utils_env import file_update_lock
 from ..utils_text import to_markdown
 
 
@@ -130,10 +131,22 @@ def _transfer(source, target, check_cancel):
             check_cancel()
             _copy_verified(source / relative / name, dest / name)
     check_cancel()
-    for relative, files in reversed(tree):
+    return tree
+
+
+def _finish_transfer(source, target, tree, check_cancel):
+    if tree and (_kind(source) != 'directory' or _kind(target) != 'directory'):
+        raise ValueError("清理前归档目录已改变，保留两侧副本等待核对")
+    for relative, files in reversed(tree or []):
+        parent = _directory(source, relative) if relative.parts else source
+        counterpart = _directory(target, relative) if relative.parts else target
         for name in files:
-            (source / relative / name).unlink()
-        (source / relative).rmdir()
+            check_cancel()
+            original, copied = parent / name, counterpart / name
+            if _kind(original) != 'file' or _kind(copied) != 'file' or not _same_contents(original, copied):
+                raise ValueError("清理前归档内容已改变，保留两侧副本等待核对")
+            original.unlink()
+        parent.rmdir()
 
 
 def reconcile_bookmark_scope(db, storage, novel_id, scope, owner, stop_requested):
@@ -149,9 +162,16 @@ def reconcile_bookmark_scope(db, storage, novel_id, scope, owner, stop_requested
         (SELECT 1 FROM sync_watermarks WHERE sync_type='bookmark_scope_move' AND key=?))"""
     if db.conn.execute(query, (novel_id, scope, key)).fetchone() is None:
         return
+    with file_update_lock(db.path.with_name('bookmark-scope-move')):
+        _reconcile_locked(db, storage, novel_id, scope, owner, key, query, check_cancel)
+
+
+def _reconcile_locked(db, storage, novel_id, scope, owner, key, query, check_cancel):
+    if db.conn.execute(query, (novel_id, scope, key)).fetchone() is None:
+        return
     check_cancel()
     db.update_watermark("bookmark_scope_move", {"target": scope}, key)
-    with db.transaction() as connection:
+    with db.read_transaction() as connection:
         row = connection.execute(query, (novel_id, scope, key)).fetchone()
         if row is None:
             return
@@ -166,7 +186,9 @@ def reconcile_bookmark_scope(db, storage, novel_id, scope, owner, stop_requested
             raise ValueError("不能确认目录属于当前作品，保留归档等待人工核对")
         source, target = _directory(old_root, relative), _directory(root, relative)
         paths = []
-        for asset_id, stored in connection.execute("SELECT asset_id,local_path FROM assets WHERE novel_id=?", (novel_id,)):
+        asset_query = "SELECT asset_id,local_path FROM assets WHERE novel_id=? ORDER BY asset_id"
+        original_assets = list(connection.execute(asset_query, (novel_id,)))
+        for asset_id, stored in original_assets:
             path = Path(stored)
             if path.is_absolute():
                 parent = next((item for item in (source, target) if path.is_relative_to(item)), None)
@@ -180,8 +202,13 @@ def reconcile_bookmark_scope(db, storage, novel_id, scope, owner, stop_requested
             if len(tail.parts) != 3 or tail.parts[0] != "assets" or ".." in tail.parts:
                 raise ValueError("附件路径异常")
             paths.append((str(target / tail), asset_id))
-        _transfer(source, target, check_cancel)
+    tree = _transfer(source, target, check_cancel)
+    check_cancel()
+    with db.transaction() as connection:
         check_cancel()
+        if (connection.execute(query, (novel_id, scope, key)).fetchone() != row
+                or original_assets != list(connection.execute(asset_query, (novel_id,)))):
+            raise ValueError("迁移期间归档记录改变，保留副本等待重试")
         connection.executemany("UPDATE assets SET local_path=? WHERE asset_id=?", paths)
         connection.execute("UPDATE novels SET restrict_value=?,archive_dir=? WHERE novel_id=?", (scope, relative.as_posix(), novel_id))
         owner_key = str(owner if owner is not None else row["user_id"])
@@ -189,4 +216,6 @@ def reconcile_bookmark_scope(db, storage, novel_id, scope, owner, stop_requested
                            (novel_id, f"bookmark_{other}", owner_key, str(row["user_id"])))
         db.upsert_source(SourceRecord(novel_id, f"bookmark_{scope}", owner_key))
         db.refresh_rescue_item("novel", novel_id)
+    _finish_transfer(source, target, tree, check_cancel)
+    with db.transaction() as connection:
         connection.execute("DELETE FROM sync_watermarks WHERE sync_type='bookmark_scope_move' AND key=?", (key,))

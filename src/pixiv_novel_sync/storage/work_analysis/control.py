@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from ...work_analysis.contracts import WorkAnalysisError, WorkLease, validate_budget
 from . import common as c
-from .schema import invalidate_sql, tombstone_sql
+from .schema import tombstone_sql
 
 
 def _finish_owner(conn, row, *, status, reason, now, refund=0.0, invalidate=False):
@@ -277,20 +277,3 @@ class WorkAnalysisControlMixin:
                 )
                 repaired += cursor.rowcount
             return repaired
-
-    def _invalidate_work_analyses_for_source(self, conn, novel_id, new_hash, *, deleted=False):
-        if not conn.in_transaction:
-            raise RuntimeError("work source invalidation requires its caller's transaction")
-        c.integer(novel_id, 1, 2**63 - 1)
-        if type(deleted) is not bool:
-            raise WorkAnalysisError("invalid_request")
-        if new_hash is not None:
-            c.hex_id(new_hash)
-        if deleted:
-            conn.execute(tombstone_sql(
-                "SELECT run_id FROM work_analysis_sources WHERE novel_id=?", source_deleted=True,
-            ), (novel_id,))
-        else:
-            conn.execute(invalidate_sql(
-                "SELECT run_id FROM work_analysis_sources WHERE novel_id=? AND text_hash IS NOT ?",
-            ), (novel_id, new_hash))

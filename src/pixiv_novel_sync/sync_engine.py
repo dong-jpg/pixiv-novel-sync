@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import time
-import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
@@ -25,7 +24,8 @@ from .storage_db import Database
 from .storage_files import FileStorage
 from .sync.archive_files import reconcile_bookmark_scope, restore_text_outputs
 from .sync.bookmark_pages import read_bookmark_page
-from .utils_env import secure_atomic_write
+from .sync.pages import as_object, field, read_list_page
+from .utils_env import secure_atomic_write, update_env_keys
 from .sync.following_snapshot import read_following_snapshot, save_following_snapshot
 from .sync.utils import (
     apply_pixiv_retry_patch,
@@ -394,12 +394,19 @@ class BookmarkNovelSyncService:
                     break
                 page_ok = True
                 page_unchanged=bool(novels)
+                archive_page = None
+                if isinstance(self.db, Database) and isinstance(self.storage, FileStorage):
+                    from .sync.archive_page import load_archive_page
+                    archive_page = load_archive_page(self.db, [int(item.id) for item in novels])
                 for novel in novels:
                     if self.stop_requested and self.stop_requested():
                         raise InterruptedError("Task stopped by user")
                     novel_id = int(novel.id)
                     try:
-                        self._ensure_bookmark_scope(novel_id, restrict, user_id)
+                        previous = archive_page[0].get(novel_id) if archive_page else None
+                        needs_move = previous and (previous["restrict_value"] != restrict or previous["scope_pending"])
+                        if archive_page is None or needs_move:
+                            self._ensure_bookmark_scope(novel_id, restrict, user_id)
                     except InterruptedError:
                         raise
                     except (OSError, ValueError) as exc:
@@ -410,7 +417,11 @@ class BookmarkNovelSyncService:
                         page_unchanged = False
                         continue
                     # 已在本地完成归档的直接跳过，不再为它们打详情接口
-                    should_skip = self._archive_complete_on_disk(novel_id, download_assets, write_markdown, write_raw_text)
+                    if archive_page is not None and not needs_move:
+                        should_skip = self._page_item_complete(previous, archive_page[1].get(novel_id, ()),
+                                                              download_assets, write_markdown, write_raw_text)
+                    else:
+                        should_skip = self._archive_complete_on_disk(novel_id, download_assets, write_markdown, write_raw_text)
                     refresh_requested = should_skip and sweep.needs_refresh(novel_id)
                     if refresh_requested:
                         should_skip = False
@@ -476,7 +487,8 @@ class BookmarkNovelSyncService:
                     # 只有实际同步（非跳过）才计入 synced_items。正文确实不可获取的
                     # （content_unavailable）也不计：它们永远归档不了，每轮都会重来一遍，
                     # 计入预算的话攒够 max_items_per_run 个就把后面的未归档收藏永远挡住（S8）。
-                    if (refresh_requested or not counters.get("skipped")) and not counters.get("content_unavailable"):
+                    if ((refresh_requested or not counters.get("skipped"))
+                            and not counters.get("content_unavailable") and not counters.get("failed_cooldown")):
                         synced_items += 1
 
                     if progress_callback:
@@ -493,7 +505,7 @@ class BookmarkNovelSyncService:
                     # 只有非跳过时才使用 item_delay：凡是走了 _sync_novel 的都发过详情请求。
                     # 不可获取的条目不受预算约束，内容未变、只补资源的（磁盘缺封面，S9）
                     # 也不计预算，都必须照常间隔，否则一串这样的条目会连发请求。
-                    if not should_skip and item_delay > 0:
+                    if not should_skip and not counters.get("failed_cooldown") and item_delay > 0:
                         if progress_callback:
                             progress_callback("rate_limit", {"seconds": item_delay})
                         _sleep_with_progress_cancel(item_delay, progress_callback)
@@ -601,25 +613,19 @@ class BookmarkNovelSyncService:
                 fetch_failed = True
                 break
 
-            previews = getattr(following_result, "user_previews", None)
-            if not isinstance(previews, (list, tuple)):
+            try:
+                previews, identifiers, next_url = read_list_page(
+                    following_result, "user_previews", identity=lambda item: field(field(item, "user", item), "id"))
+                if seen_ids.intersection(identifiers):
+                    raise ValueError("关注名单分页重复")
+                following_query = next_user_page_query(self.api, next_url, next_query)
+            except ValueError:
                 return collected, True, True
-            for user_preview in previews:
-                user = getattr(user_preview, "user", user_preview)
-                author_id = getattr(user, "id", None)
-                if author_id is None:
-                    return collected, True, True
-                author_id = int(author_id)
-                if author_id in seen_ids:
-                    continue
+            for user_preview, author_id in zip(previews, identifiers):
+                user = as_object(field(user_preview, "user", user_preview))
                 seen_ids.add(author_id)
                 collected.append(user)
-
-            try:
-                next_query = next_user_page_query(self.api, getattr(following_result, "next_url", None), next_query)
-            except ValueError:
-                logger.warning("公开关注名单第 %d 页的下一页无效，未发布快照", page_count)
-                return collected, True, True
+            next_query = following_query
             if next_query and page_delay > 0:
                 if progress_callback:
                     progress_callback("rate_limit", {"seconds": page_delay})
@@ -633,8 +639,8 @@ class BookmarkNovelSyncService:
         stats = {"users": 0, "following_users_scanned": 0}
         for restrict in ("public", "private"):
             part = self.sync_following_list(progress_callback, restrict)
-            for field in ("users", "following_users_scanned"):
-                stats[field] += part[field]
+            for metric in ("users", "following_users_scanned"):
+                stats[metric] += part[metric]
             stats[f"{restrict}_users"] = part["users"]
             if part.get("incomplete"):
                 stats.update(incomplete=True, failed=part.get("failed", 0), aborted_reason="following_snapshot_unavailable")
@@ -1183,635 +1189,9 @@ class BookmarkNovelSyncService:
         return stats
 
     def sync_subscribed_series(self, progress_callback: Any = None, limit: int = 0) -> dict[str, int]:
-        """获取用户订阅的系列列表（从 watchlist 页面）"""
-        stats = {"series_synced": 0, "novels": 0, "assets_downloaded": 0}
-        refresh_remaining = 10
-        
-        logger.info("Fetching subscribed series list (limit=%d)", limit)
-        if progress_callback:
-            progress_callback("phase", {"phase": "获取订阅系列"})
-        
-        series_list = []
-        # 配了 Cookie 却没能完整读到追更清单（Cookie 失效且刷新失败、非 200、翻页失败）。
-        # 这时会静默回落到数据库里的旧订阅、或只同步读到的那几页，新追更这一轮进不来，
-        # 必须体现在 stats 里，不能记成绿色的「成功」。
-        watchlist_unavailable = False
+        from .sync.subscribed_series import sync_subscribed_series
 
-        # 方式1: 使用 Pixiv Web Cookie 调用 Web API
-        web_cookie = self.settings.pixiv.web_cookie
-        if web_cookie:
-            watchlist_confirmed = False
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Accept": "application/json",
-                    "Accept-Language": "zh_CN",
-                    "Referer": "https://www.pixiv.net/following/watchlist/novels",
-                    "Cookie": web_cookie,
-                }
-                
-                proxies = {"http": self.settings.pixiv.proxy, "https": self.settings.pixiv.proxy} if self.settings.pixiv.proxy else None
-                
-                # 使用不带 new=1 的端点获取全部订阅系列
-                api_endpoints = [
-                    "https://www.pixiv.net/ajax/watch_list/novel?p=1&lang=zh",
-                ]
-                
-                for endpoint in api_endpoints:
-                    try:
-                        logger.info("Trying Web API: %s", endpoint)
-                        response = requests.get(
-                            endpoint, headers=headers, proxies=proxies,
-                            timeout=self.settings.pixiv.timeout,
-                            verify=self.settings.pixiv.verify_ssl,
-                        )
-                        logger.info("Web API %s returned status: %s", endpoint, response.status_code)
-                        if response.status_code in (401, 403):
-                            # Cookie 过期，尝试自动刷新
-                            logger.warning("Web Cookie 已过期 (status=%d)，尝试自动刷新...", response.status_code)
-                            new_cookie = self._auto_refresh_web_cookie()
-                            if new_cookie:
-                                web_cookie = new_cookie
-                                headers["Cookie"] = new_cookie
-                                # 用新 cookie 重试
-                                response = requests.get(
-                                    endpoint, headers=headers, proxies=proxies,
-                                    timeout=self.settings.pixiv.timeout,
-                                    verify=self.settings.pixiv.verify_ssl,
-                                )
-                                logger.info("Retry with new cookie, status: %s", response.status_code)
-                            else:
-                                logger.warning("Web Cookie 自动刷新失败，跳过 Web API")
-                                continue
-                        if response.status_code == 200:
-                            data = response.json()
-                            if data.get("error"):
-                                logger.warning("Web API returned error: %s", data.get("message", "unknown"))
-                                continue
-                            watchlist_confirmed = True
-                            body = data.get("body", {})
-                            # 记录关键字段结构
-                            page_info = body.get("page", {})
-                            thumbnails = body.get("thumbnails", {})
-                            novel_series_thumbs = thumbnails.get("novelSeries", {})
-                            watched_ids = page_info.get("watchedSeriesIds", [])
-                            logger.info("page.total=%s, page.maxPage=%s, watchedSeriesIds count=%d",
-                                       page_info.get("total"), page_info.get("maxPage"), len(watched_ids))
-                            # novelSeries 可能是 dict {id: url} 也可能是 list
-                            if isinstance(novel_series_thumbs, list):
-                                logger.info("thumbnails.novelSeries is list with %d items", len(novel_series_thumbs))
-                                # list 格式无法直接映射，后续用 App API 获取封面
-                                novel_series_thumbs = {}
-                            elif isinstance(novel_series_thumbs, dict) and novel_series_thumbs:
-                                first_key = list(novel_series_thumbs.keys())[0]
-                                logger.info("thumbnails.novelSeries: %d items, first key=%s, val=%s",
-                                           len(novel_series_thumbs), first_key,
-                                           str(novel_series_thumbs.get(first_key, ""))[:200])
-                            if watched_ids:
-                                logger.info("watchedSeriesIds sample: %s", watched_ids[:5])
-                            
-                            # 整理数据: watchedSeriesIds 是有序的系列 ID 列表
-                            # thumbnails.novelSeries 是 {seriesId: thumbnailUrl} 的映射
-                            if watched_ids:
-                                # 处理分页
-                                max_page = page_info.get("maxPage", 1)
-                                all_watched_ids = list(watched_ids)
-                                if max_page > 1:
-                                    for page_num in range(2, max_page + 1):
-                                        try:
-                                            paged_url = endpoint.replace("p=1", f"p={page_num}")
-                                            logger.info("Fetching page %d/%d: %s", page_num, max_page, paged_url)
-                                            paged_resp = requests.get(
-                                                paged_url, headers=headers, proxies=proxies,
-                                                timeout=self.settings.pixiv.timeout,
-                                                verify=self.settings.pixiv.verify_ssl,
-                                            )
-                                            if paged_resp.status_code == 200:
-                                                paged_data = paged_resp.json()
-                                                paged_body = paged_data.get("body", {})
-                                                paged_thumbs = paged_body.get("thumbnails", {}).get("novelSeries", {})
-                                                paged_ids = paged_body.get("page", {}).get("watchedSeriesIds", [])
-                                                all_watched_ids.extend(paged_ids)
-                                                if isinstance(novel_series_thumbs, dict) and isinstance(paged_thumbs, dict):
-                                                    novel_series_thumbs.update(paged_thumbs)
-                                            else:
-                                                logger.warning("Watchlist page %d returned %s", page_num, paged_resp.status_code)
-                                                watchlist_confirmed = False
-                                        except InterruptedError:
-                                            raise
-                                        except Exception as e:
-                                            logger.warning("Failed to fetch page %d: %s", page_num, e)
-                                            watchlist_confirmed = False
-                                
-                                for sid in all_watched_ids:
-                                    cover = ""
-                                    if isinstance(novel_series_thumbs, dict):
-                                        cover = novel_series_thumbs.get(str(sid), "")
-                                    series_list.append({
-                                        "series_id": str(sid),
-                                        "cover_url": cover,
-                                    })
-                                logger.info("Found %d subscribed series from watchlist (all pages)", len(series_list))
-                                
-                                # 仅更新已有系列的封面，不创建新的空记录
-                                # 新系列会在后续 App API 获取详情后才插入
-                                for s in series_list:
-                                    try:
-                                        series_id = int(s["series_id"])
-                                        existing = self.db.conn.execute(
-                                            "SELECT 1 FROM series WHERE series_id = ?",
-                                            (series_id,),
-                                        ).fetchone()
-                                        if existing:
-                                            # 已有系列：只更新封面和订阅标记
-                                            self.db.upsert_subscribed_series(
-                                                series_id=series_id, title="", description="",
-                                                user_id=0, cover_url=s.get("cover_url", ""), total_novels=0,
-                                            )
-                                        # 新系列：不在此处插入，等 App API 获取详情后再插入
-                                    except InterruptedError:
-                                        raise
-                                    except Exception:
-                                        pass
-                                
-                                break
-                    except InterruptedError:
-                        raise
-                    except Exception as e:
-                        logger.warning("Web API %s failed: %s", endpoint, str(e))
-                
-            except InterruptedError:
-                raise
-            except Exception as e:
-                logger.warning("Web API failed: %s", str(e))
-            watchlist_unavailable = not watchlist_confirmed
-            if watchlist_unavailable:
-                logger.warning("追更清单没能完整读取（Cookie 失效或请求失败），本轮按不完整处理")
-        else:
-            logger.info("No PIXIV_WEB_COOKIE configured, skipping Web API")
-        
-        # 方式1.5: 从 Web API 获取的 series_list 中，调用 App API 获取系列详情
-        repaired = self.db.repair_blank_series_titles()
-        if repaired:
-            logger.info("Repaired %d blank series titles before subscribed series sync", repaired)
-        if not series_list:
-            logger.info("Falling back to subscribed series from DB")
-            try:
-                rows = self.db.conn.execute(
-                    """
-                    SELECT series_id, title, description, user_id, cover_url, total_novels
-                    FROM series
-                    WHERE is_subscribed = 1
-                    ORDER BY last_seen_at DESC
-                    """
-                ).fetchall()
-                for row in rows:
-                    series_list.append({
-                        "series_id": str(row[0]),
-                        "cover_url": row[4] or "",
-                    })
-                logger.info("Loaded %d subscribed series from DB fallback", len(series_list))
-            except InterruptedError:
-                raise
-            except Exception as e:
-                logger.warning("Failed to load subscribed series from DB: %s", str(e))
-
-        if series_list:
-            logger.info("Fetching details for %d series via App API", len(series_list))
-            series_delay = self.settings.sync.delay_seconds_between_series
-            skip_delay = self.settings.sync.delay_seconds_between_skips
-            _first_logged = False
-            synced_series_count = 0  # 实际有新内容的系列数（跳过的不算）
-            # 使用 while 循环以支持顺延：当 limit > 0 时，全部跳过的系列不计入 limit
-            series_queue = self._order_subscribed_series_for_rotation(list(series_list))
-            queue_idx = 0
-            consecutive_fetch_failures = 0
-            max_consecutive_fetch_failures = 5
-            # 本轮"未跑完"的两类原因，最终必须体现在返回的 stats 里：
-            # aborted_reason —— 连续失败被迫中止（疑似风控/限流），剩余系列根本没跑；
-            # truncated_series —— 某些系列的章节分页被 max_pages_per_run 截断。
-            aborted_reason: str | None = None
-            truncated_series = 0
-            # Pixiv 明确回复「系列已删除/不存在」的数量。这类响应是确定性结论而不是
-            # 失败：生产实测 watchlist 里长期躺着 24 个已删系列，其中队尾有连续 5 个以上，
-            # 一旦计入 consecutive_fetch_failures 就会每轮都把整轮误判成 rate_limited
-            # 中止（processed 213/214），既冤枉了风控也让最后的真系列永远同步不到。
-            dead_series = 0
-            while queue_idx < len(series_queue):
-                if limit > 0 and synced_series_count >= limit:
-                    break
-                # 系列循环开头显式探询取消：即使 chapter_delay/series_delay 为 0
-                # 导致后续无可打断的 sleep，也能在此处响应停止信号。
-                if progress_callback:
-                    progress_callback("_cancel_check", {})
-                item = series_queue[queue_idx]
-                queue_idx += 1
-                series_idx = queue_idx
-                sid = item.get("series_id")
-                cover_from_web = item.get("cover_url", "")
-
-                if progress_callback:
-                    progress_callback("phase", {"phase": f"同步系列 {series_idx} (已同步 {synced_series_count}{f'/{limit}' if limit > 0 else ''}) (ID: {sid})"})
-                self.db.update_watermark("subscribed_series_visit", {}, key=str(sid))
-                try:
-                    series_data = self.api.novel_series(int(sid))
-                except InterruptedError:
-                    raise
-                except Exception as e:
-                    consecutive_fetch_failures += 1
-                    stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                    logger.warning("Failed to fetch series %s: %s", sid, e)
-                    if progress_callback:
-                        progress_callback("phase", {"phase": f"系列 {sid}: 获取失败，已连续失败 {consecutive_fetch_failures} 次"})
-                    if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                        aborted_reason = "series_detail_unavailable"
-                        break
-                    continue
-                try:
-                    if series_data and not _first_logged:
-                        _first_logged = True
-                        logger.info("novel_series response keys: %s", list(series_data.keys()) if isinstance(series_data, dict) else "N/A")
-                        _detail = series_data.get("novel_series_detail") if isinstance(series_data, dict) else None
-                        if _detail and isinstance(_detail, dict):
-                            logger.info("novel_series_detail keys: %s", list(_detail.keys()))
-                    if series_data:
-                        # novel_series 返回 dict，用 .get() 取值
-                        detail = series_data.get("novel_series_detail") if isinstance(series_data, dict) else None
-                        if not detail:
-                            detail = getattr(series_data, "novel_series_detail", None)
-                        if detail:
-                            consecutive_fetch_failures = 0
-                            # detail 可能是 dict 或对象
-                            if isinstance(detail, dict):
-                                title = detail.get("title", "")
-                                desc = detail.get("caption", "")
-                                user = detail.get("user")
-                                total = detail.get("content_count", 0)
-                            else:
-                                title = getattr(detail, "title", "")
-                                desc = getattr(detail, "caption", "")
-                                user = getattr(detail, "user", None)
-                                total = getattr(detail, "content_count", 0)
-                            
-                            # 封面图: 从 first_novel 或 novels[0] 获取
-                            cover = cover_from_web
-                            if isinstance(series_data, dict):
-                                first_novel = series_data.get("novel_series_first_novel")
-                                if first_novel and isinstance(first_novel, dict):
-                                    cover = first_novel.get("url", "") or first_novel.get("image_urls", {}).get("large", "") or cover
-                                if not cover:
-                                    novels_list = series_data.get("novels", [])
-                                    if novels_list and isinstance(novels_list[0], dict):
-                                        cover = novels_list[0].get("url", "") or novels_list[0].get("image_urls", {}).get("large", "") or cover
-                            
-                            if isinstance(user, dict):
-                                user_id = int(user.get("id", 0))
-                                user_name = user.get("name", "unknown")
-                                user_account = user.get("account")
-                            elif user:
-                                user_id = int(user.id)
-                                user_name = getattr(user, "name", "unknown")
-                                user_account = getattr(user, "account", None)
-                            else:
-                                user_id = 0
-                                user_name = "unknown"
-                                user_account = None
-                            
-                            self.db.upsert_subscribed_series(
-                                series_id=int(sid), title=title, description=desc,
-                                user_id=user_id, cover_url=cover, total_novels=total or 0,
-                            )
-                            if user_id:
-                                self.db.upsert_user(UserRecord(
-                                    user_id=user_id, name=user_name,
-                                    account=user_account, raw_json="{}",
-                                ))
-                            logger.info("Synced series: %s (ID: %s, chapters: %s)", title, sid, total)
-
-                            remote_total = int(total or 0)
-                            download_assets = self.settings.sync.download_assets
-                            local_complete_count = self.db.count_series_complete_novels(
-                                int(sid),
-                                require_assets=download_assets,
-                            )
-                            # 章数相同不代表同一份目录：删一章再加一章、或磁盘附件
-                            # 丢失时都必须继续处理。只有首页已经给出完整且无重复的
-                            # 章节身份，并逐本核实文件，才能跳过整部；长系列仍按预算翻页。
-                            first_items = series_data.get("novels", []) if isinstance(series_data, dict) else []
-                            first_ids = [item["id"] for item in first_items
-                                         if isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0]
-                            complete_inventory = (
-                                isinstance(series_data, dict) and not series_data.get("next_url")
-                                and len(first_ids) == len(first_items) == len(set(first_ids)) == remote_total
-                            )
-                            from .sync.series_inventory import needs_refresh, remember_order
-                            rescan_days = getattr(self.settings.sync, "archive_rescan_days", 7)
-                            if complete_inventory:
-                                remember_order(self.db, int(sid), first_ids, remote_total)
-                            if (remote_total > 0 and local_complete_count == remote_total and complete_inventory
-                                    and all(self._archive_complete_on_disk(novel_id, download_assets)
-                                            and not needs_refresh(self.db, novel_id, rescan_days)
-                                            for novel_id in first_ids)):
-                                stats["skipped"] = stats.get("skipped", 0) + remote_total
-                                logger.info(
-                                    "Skip full series %s: verified %d archived chapters against remote total=%d",
-                                    sid,
-                                    local_complete_count,
-                                    remote_total,
-                                )
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"系列 {title or sid}: 本地 {local_complete_count} 章完整，跳过全系列"})
-                                continue
-
-                            # 同步系列中的所有章节（含正文）
-                            chapter_delay = self.settings.sync.delay_seconds_between_chapters
-                            write_markdown = self.settings.sync.write_markdown
-                            write_raw_text = self.settings.sync.write_raw_text
-
-                            if isinstance(series_data, dict):
-                                all_novel_items = list(series_data.get("novels", []))
-                                # 处理分页
-                                next_url = series_data.get("next_url")
-                                series_page_count = 1
-                                series_safety_limit = _resolve_series_max_pages(self.settings) or 100  # 翻页上限兜底
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"系列 {title or sid}: 已获取 {len(all_novel_items)} 章"})
-                                while next_url:
-                                    if series_page_count >= series_safety_limit:
-                                        logger.info("Reached page safety limit=%s for series %s, stopping pagination", series_safety_limit, sid)
-                                        # 该系列本轮没取全章节（配置的
-                                        # series_max_pages_per_run 太小时尤其明显），
-                                        # 必须让调用方看到"未取完"。
-                                        truncated_series += 1
-                                        if progress_callback:
-                                            progress_callback("phase", {"phase": f"系列 {title or sid}: 已达单轮翻页上限 {series_safety_limit}，本轮未取完全部章节"})
-                                        break
-                                    try:
-                                        series_page_count += 1
-                                        next_query = self.api.parse_qs(next_url) or {}
-                                        last_order = next_query.get("last_order")
-                                        next_data = self.api.novel_series(int(sid), last_order=last_order) if last_order else None
-                                        if response_is_pixiv_error_page(next_data):
-                                            # 翻页拿到错误页 = 本轮没取全章节，与触顶同样计入
-                                            # truncated_series；静默 break 会让缺章的系列显示成功
-                                            logger.warning("Series %s next page 返回错误页，本轮未取完: %s", sid, next_data)
-                                            truncated_series += 1
-                                            break
-                                        if isinstance(next_data, dict):
-                                            all_novel_items.extend(next_data.get("novels", []))
-                                            next_url = next_data.get("next_url")
-                                            if progress_callback:
-                                                progress_callback("phase", {"phase": f"系列 {title or sid}: 已获取 {len(all_novel_items)} 章"})
-                                        else:
-                                            truncated_series += 1
-                                            break
-                                    except InterruptedError:
-                                        raise
-                                    except Exception as e:
-                                        logger.warning("Failed to fetch next page for series %s: %s", sid, e)
-                                        truncated_series += 1
-                                        break
-                                
-                                chapter_count = 0
-                                skipped_count = 0
-
-                                if not next_url:
-                                    remember_order(self.db, int(sid), [item.get("id") for item in all_novel_items
-                                                                     if isinstance(item, dict)], remote_total)
-
-                                for idx, novel_item in enumerate(all_novel_items):
-                                    # 章节循环开头显式探询取消：即便 chapter_delay/skip_delay
-                                    # 为 0（无可打断的 sleep），用户的停止请求也能在此生效。
-                                    if progress_callback:
-                                        progress_callback("_cancel_check", {})
-                                    if not isinstance(novel_item, dict):
-                                        continue
-                                    novel_id = int(novel_item.get("id", 0))
-                                    if not novel_id:
-                                        continue
-
-                                    # 只有正文和必要资源都完整时才跳过；否则补同步。
-                                    archived = self._archive_complete_on_disk(novel_id, download_assets)
-                                    if archived and (refresh_remaining <= 0 or not needs_refresh(self.db, novel_id, rescan_days)):
-                                        skipped_count += 1
-                                        if progress_callback:
-                                            progress_callback("phase", {"phase": f"  [{idx+1}/{len(all_novel_items)}] 跳过已存在: {novel_id}"})
-                                        if skip_delay > 0:
-                                            _sleep_with_progress_cancel(skip_delay, progress_callback)
-                                        continue
-
-                                    # 抓取失败冷却窗口：连败作品本轮跳过重试（不发请求、
-                                    # 不烧 30s/章预算），窗口过后照常重试（瞬时风控隔日自愈）。
-                                    if self._novel_in_fetch_cooldown(novel_id):
-                                        stats["failed_cooldown"] = stats.get("failed_cooldown", 0) + 1
-                                        stats.update(incomplete=True)
-                                        stats.setdefault("aborted_reason", "novel_fetch_cooldown")
-                                        continue
-
-                                    if archived:
-                                        refresh_remaining -= 1
-                                        stats["body_rechecks"] = stats.get("body_rechecks", 0) + 1
-
-                                    if progress_callback:
-                                        progress_callback("phase", {"phase": f"  [{idx+1}/{len(all_novel_items)}] 同步章节: {novel_id}"})
-
-                                    novel_obj = types.SimpleNamespace(id=novel_id)
-                                    counters = self._sync_novel(
-                                        novel_obj, None,  # 沿用已归档的 restrict，新作品落 public（S10）
-                                        download_assets, write_markdown, write_raw_text,
-                                        source_type="subscribed_series",
-                                        source_key=str(sid),
-                                    )
-
-                                    if counters.get("novels", 0) > 0:
-                                        chapter_count += 1
-                                        stats["novels"] += 1
-                                    for metric in ("novels_created", "metadata_updated", "texts_updated", "assets_downloaded", "failed_assets"):
-                                        stats[metric] = stats.get(metric, 0) + counters.get(metric, 0)
-                                    if counters.get("failed", 0):
-                                        stats["failed"] = stats.get("failed", 0) + counters.get("failed", 0)
-                                        stats["incomplete"] = True
-                                        stats.setdefault("aborted_reason", "novel_sync_errors")
-                                    if counters.get("content_unavailable", 0):
-                                        # 正文确实已不可获取（作品删除/私密）：与临时失败分开计数，
-                                        # 避免每轮同步都当成普通 failed 反复重试。
-                                        stats["content_unavailable"] = (
-                                            stats.get("content_unavailable", 0)
-                                            + counters.get("content_unavailable", 0)
-                                        )
-                                    if idx < len(all_novel_items) - 1 and chapter_delay > 0:
-                                        _sleep_with_progress_cancel(chapter_delay, progress_callback)
-
-                                stats["skipped"] = stats.get("skipped", 0) + skipped_count
-                                if chapter_count:
-                                    logger.info("  Synced %d chapters, skipped %d for series %s", chapter_count, skipped_count, sid)
-                                    if progress_callback:
-                                        progress_callback("phase", {"phase": f"系列 {title or sid}: 同步 {chapter_count} 章, 跳过 {skipped_count} 章"})
-                                if chapter_count > 0:
-                                    synced_series_count += 1
-                        else:
-                            # 先分辨「Pixiv 明确说这个系列没了」和「拿不到详情，原因不明」。
-                            # 复用状态检查那套 fail-safe 三态判定（同一份关键词/限流词表），
-                            # 不额外发请求：series_data 就是刚拿到的响应。
-                            verdict = _classify_series_response(series_data)
-                            if verdict == "auth_failed":
-                                # 认证失败同 unknown 一样拿不到详情，但它是确定性错误：
-                                # 剩余系列也都会失败，立即中止并记 auth_failed。
-                                logger.error("Series %s detail fetch failed: Pixiv 认证失败（token 已失效）", sid)
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": "Pixiv 认证失败（token 已失效），本轮追更同步中止"})
-                                aborted_reason = "auth_failed"
-                                break
-                            if verdict == "missing":
-                                dead_series += 1
-                                consecutive_fetch_failures = 0
-                                try:
-                                    self.db.upsert_series_status(int(sid), "deleted")
-                                except InterruptedError:
-                                    raise
-                                except Exception as exc:  # pragma: no cover - 状态写回失败不该中断同步
-                                    logger.warning("标记系列 %s 已删除失败: %s", sid, exc)
-                                logger.info("Series %s is gone on Pixiv; marked deleted (not a fetch failure)", sid)
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"系列 {sid}: Pixiv 已删除，标记后跳过"})
-                            else:
-                                consecutive_fetch_failures += 1
-                                stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                                logger.warning("No detail found for series %s, keys: %s", sid, list(series_data.keys()) if isinstance(series_data, dict) else "N/A")
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"系列 {sid}: 获取详情失败，已连续失败 {consecutive_fetch_failures} 次"})
-                                if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                                    logger.warning(
-                                        "Stopping subscribed series sync after %d consecutive series detail failures: %s",
-                                        consecutive_fetch_failures,
-                                        verdict,
-                                    )
-                                    if progress_callback:
-                                        progress_callback("phase", {"phase": "连续获取系列详情失败，已暂停追更系列同步"})
-                                    aborted_reason = "rate_limited" if verdict == "rate_limited" else "series_detail_unavailable"
-                                    break
-                    else:
-                        consecutive_fetch_failures += 1
-                        stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                        logger.warning("Empty response for series %s", sid)
-                        if progress_callback:
-                            progress_callback("phase", {"phase": f"系列 {sid}: 获取详情为空，已连续失败 {consecutive_fetch_failures} 次"})
-                        if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                            logger.warning(
-                                "Stopping subscribed series sync after %d consecutive empty series responses",
-                                consecutive_fetch_failures,
-                            )
-                            if progress_callback:
-                                progress_callback("phase", {"phase": "连续获取系列详情为空，已暂停追更系列同步"})
-                            aborted_reason = "series_detail_unavailable"
-                            break
-                except InterruptedError:
-                    # 用户取消必须原样上抛。章节同步里的其它异常不能计入系列熔断。
-                    raise
-                except SyncAccountError as exc:
-                    logger.warning("Series %s chapters aborted: %s", sid, exc.message)
-                    if progress_callback:
-                        progress_callback("phase", {"phase": f"{exc.message}，本轮追更同步中止"})
-                    aborted_reason = exc.code
-                    break
-                except Exception as e:
-                    stats["failed"] = stats.get("failed", 0) + 1
-                    logger.warning("Series %s processing failed: %s", sid, e)
-                    continue
-
-                # 系列之间的延迟
-                if series_delay > 0 and queue_idx < len(series_queue):
-                    _sleep_with_progress_cancel(series_delay, progress_callback)
-            stats["series_synced"] = synced_series_count
-            # 让调用方能判断"这轮到底跑完没有"：只看 series_synced 是看不出来的
-            # （中止时它同样是 0）。
-            stats["series_total"] = len(series_queue)
-            stats["series_processed"] = queue_idx
-            stats["series_remaining"] = max(len(series_queue) - queue_idx, 0)
-            if stats.get("series_detail_errors"):
-                stats["failed"] = stats.get("failed", 0) + stats["series_detail_errors"]
-            # 已删系列是正常结论而非异常，单独计数：它既不该让本轮变成 incomplete，
-            # 也需要在任务日志里看得见（否则 series_total 和实际同步量的差额无从解释）。
-            if dead_series:
-                stats["series_deleted"] = dead_series
-                logger.info("Marked %d subscribed series as deleted on Pixiv", dead_series)
-            if truncated_series:
-                stats["truncated"] = True
-                stats["truncated_series"] = truncated_series
-                stats["incomplete"] = True
-            if watchlist_unavailable:
-                stats["watchlist_unavailable"] = True
-                # 熔断（rate_limited）更严重，保留它作为主原因
-                aborted_reason = aborted_reason or "watchlist_unavailable"
-            if aborted_reason:
-                stats["aborted_reason"] = aborted_reason
-                stats["incomplete"] = True
-                logger.warning(
-                    "Subscribed series sync aborted (%s): processed %d/%d series, synced %d series, %d novels",
-                    aborted_reason,
-                    queue_idx,
-                    len(series_queue),
-                    synced_series_count,
-                    stats["novels"],
-                )
-            else:
-                logger.info("Subscribed series sync completed: %d series, %d novels", synced_series_count, stats["novels"])
-            return stats
-        
-        # 方式2: 从已同步的小说中提取系列元数据（兼容旧数据）
-        # S6: 只在已有订阅行时才用此回落（新装且没有 Cookie 时不误标）
-        if not series_list:
-            has_any_subscription = self.db.conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM series WHERE is_subscribed = 1)"
-            ).fetchone()[0]
-
-            if has_any_subscription:
-                logger.info("Extracting series from synced novels (fallback for existing subscriptions)")
-                try:
-                    rows = self.db.conn.execute(
-                        """
-                        SELECT DISTINCT n.series_id,
-                               COALESCE(se.title, MIN(n.title)) as title,
-                               se.description,
-                               n.user_id,
-                               u.name as author_name,
-                               se.cover_url,
-                               COUNT(*) as total_novels
-                        FROM novels n
-                        LEFT JOIN series se ON se.series_id = n.series_id
-                        LEFT JOIN users u ON u.user_id = n.user_id
-                        WHERE n.series_id IS NOT NULL
-                        GROUP BY n.series_id
-                        ORDER BY MAX(n.last_seen_at) DESC
-                        """
-                    ).fetchall()
-
-                    for row in rows:
-                        series_id = row[0]
-                        self.db.upsert_subscribed_series(
-                            series_id=series_id,
-                            title=row[1] or "",
-                            description=row[2] or "",
-                            user_id=row[3] or 0,
-                            cover_url=row[5],
-                            total_novels=row[6] or 0,
-                        )
-                        stats["series_synced"] += 1
-                        logger.info("Synced series from DB: %s (ID: %s)", row[1], series_id)
-
-                except InterruptedError:
-                    raise
-                except Exception as e:
-                    logger.warning("Failed to extract series from DB: %s", str(e))
-            else:
-                logger.info("Skipping series extraction: no existing subscriptions (new installation without Cookie)")
-
-        if watchlist_unavailable:
-            stats["watchlist_unavailable"] = True
-            stats["aborted_reason"] = "watchlist_unavailable"
-            stats["incomplete"] = True
-        logger.info("Subscribed series sync completed: %d series", stats["series_synced"])
-        return stats
+        return sync_subscribed_series(self, progress_callback, limit)
 
     # ── 取消收藏/追更检测 ──────────────────────────────────────
 
@@ -1872,7 +1252,6 @@ class BookmarkNovelSyncService:
         # load_dotenv 默认不覆盖已存在的环境变量：只写 .env 的话，同一进程里下一轮任务的
         # load_settings 仍读到旧 Cookie，每轮都重新 401 再跑一遍 Playwright 登录。
         # 与 oauth_helper.save_to_env 同步 os.environ 的做法一致。
-        os.environ["PIXIV_WEB_COOKIE"] = cookie_string
         # 查找 .env 文件路径
         env_path = Path(os.getenv("ENV_PATH", ".env"))
         if not env_path.exists():
@@ -1883,20 +1262,7 @@ class BookmarkNovelSyncService:
                     break
 
         if env_path.exists():
-            content = env_path.read_text(encoding="utf-8")
-            lines = content.splitlines()
-            new_lines = []
-            found = False
-            for line in lines:
-                if line.startswith("PIXIV_WEB_COOKIE="):
-                    new_lines.append(f"PIXIV_WEB_COOKIE={cookie_string}")
-                    found = True
-                else:
-                    new_lines.append(line)
-            if not found:
-                new_lines.append(f"PIXIV_WEB_COOKIE={cookie_string}")
-            payload = ("\n".join(new_lines) + "\n").encode("utf-8")
-            secure_atomic_write(env_path, payload)
+            update_env_keys(env_path, {"PIXIV_WEB_COOKIE": cookie_string}, writer=secure_atomic_write)
             logger.info("Web Cookie 已保存到 %s", env_path)
         else:
             logger.warning("未找到 .env 文件，无法保存 Web Cookie")
@@ -2189,66 +1555,31 @@ class BookmarkNovelSyncService:
             remote_ids.update(scope_ids)
         return remote_ids
 
-    def _fetch_remote_subscribed_series_ids(self) -> set[int] | None:
-        """获取 Pixiv 上当前全部追更系列的 series_id 集合。
+    def _check_cancel(self, progress_callback=None):
+        if self.stop_requested and self.stop_requested():
+            raise InterruptedError("Task stopped by user")
+        if progress_callback:
+            progress_callback("_cancel_check", {})
+        return False
 
-        失败/无 cookie 时返回 None 表示"不完整"，调用方必须据此跳过取消检测，
-        不能返回空集（空集会被差集逻辑当作"全部已取消追更"误删）。
-        """
-        web_cookie = self.settings.pixiv.web_cookie
-        if not web_cookie:
-            logger.info("No web_cookie, skipping remote series fetch")
-            return None
-        remote_ids: set[int] = set()
+    def _read_watchlist(self, progress_callback=None):
+        from .sync.watchlist import fetch_watchlist
+
         try:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept": "application/json",
-                "Referer": "https://www.pixiv.net/following/watchlist/novels",
-                "Cookie": web_cookie,
-            }
-            proxies = {"http": self.settings.pixiv.proxy, "https": self.settings.pixiv.proxy} if self.settings.pixiv.proxy else None
-            endpoint = "https://www.pixiv.net/ajax/watch_list/novel?p=1&lang=zh"
-            response = requests.get(endpoint, headers=headers, proxies=proxies,
-                                         timeout=self.settings.pixiv.timeout, verify=self.settings.pixiv.verify_ssl)
-            if response.status_code in (401, 403):
-                logger.warning("Web Cookie 已过期 (status=%d)，尝试自动刷新...", response.status_code)
-                new_cookie = self._auto_refresh_web_cookie()
-                if new_cookie:
-                    headers["Cookie"] = new_cookie
-                    response = requests.get(endpoint, headers=headers, proxies=proxies,
-                                                 timeout=self.settings.pixiv.timeout, verify=self.settings.pixiv.verify_ssl)
-                else:
-                    logger.warning("Web Cookie 自动刷新失败")
-                    return None
-            if response.status_code != 200:
-                logger.warning("Watchlist endpoint returned %s", response.status_code)
-                return None
-            data = response.json()
-            body = data.get("body", {})
-            page_info = body.get("page", {})
-            watched_ids = page_info.get("watchedSeriesIds", [])
-            remote_ids.update(int(sid) for sid in watched_ids)
-            max_page = page_info.get("maxPage", 1)
-            for page_num in range(2, max_page + 1):
-                paged_url = endpoint.replace("p=1", f"p={page_num}")
-                # 与 _fetch_remote_bookmark_ids 同一限速通道：直连 www.pixiv.net 的
-                # Cookie 接口此前零间隔连续翻页，是同文件内唯一的无速请求路径
-                self.rate_limiter.wait(stop_requested=self.stop_requested)
-                paged_resp = requests.get(paged_url, headers=headers, proxies=proxies,
-                                                timeout=self.settings.pixiv.timeout, verify=self.settings.pixiv.verify_ssl)
-                if paged_resp.status_code != 200:
-                    logger.warning("Watchlist page %d returned %s; aborting (incomplete)", page_num, paged_resp.status_code)
-                    return None
-                paged_data = paged_resp.json()
-                paged_ids = paged_data.get("body", {}).get("page", {}).get("watchedSeriesIds", [])
-                remote_ids.update(int(sid) for sid in paged_ids)
+            return fetch_watchlist(
+                self.settings.pixiv, requests.get, self._auto_refresh_web_cookie,
+                lambda: self.rate_limiter.wait(stop_requested=lambda: self._check_cancel(progress_callback)),
+                lambda: self._check_cancel(progress_callback),
+            )
         except InterruptedError:
             raise
-        except Exception as e:
-            logger.warning("Failed to fetch remote subscribed series: %s", e)
+        except Exception as exc:
+            logger.warning("追更清单未完整取得，保留已有数据：%s", type(exc).__name__)
             return None
-        return remote_ids
+
+    def _fetch_remote_subscribed_series_ids(self) -> set[int] | None:
+        observed = self._read_watchlist()
+        return {int(item["series_id"]) for item in observed} if observed is not None else None
 
     def _asset_file_present(self, novel_dir: Path, asset_type: str, asset_url: str) -> bool:
         """资源文件是否真的在磁盘上且非空；storage 不提供检查时按「在」处理（测试替身）。"""
@@ -2285,6 +1616,21 @@ class BookmarkNovelSyncService:
             "AND key=CAST(n.novel_id AS TEXT)) AS scope_pending FROM novels n LEFT JOIN users u USING(user_id) "
             "WHERE n.novel_id=?", (novel_id,)
         ).fetchone()
+
+    def _page_item_complete(self, row, images, require_assets, write_markdown, write_raw_text):
+        from .illustrations import safe_image_path
+
+        if row is None or row["scope_pending"] or not row["has_content"]:
+            return False
+        restore_text_outputs(self.db, self.storage, row, write_markdown, write_raw_text)
+        if not require_assets:
+            return True
+        if any(safe_image_path(self.settings, asset) is None for asset in images):
+            return False
+        if not (row["cover_url"] or "").strip():
+            return True
+        cover = self.storage.get_novel_cover_path(dict(row))
+        return bool(row["cover_recorded"] and cover and self.storage.asset_file_present(cover))
 
     def _archive_complete_on_disk(self, novel_id: int, require_assets: bool,
                                   write_markdown: bool | None = None, write_raw_text: bool | None = None) -> bool:

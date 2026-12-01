@@ -1258,7 +1258,7 @@ def test_same_hash_upsert_and_metadata_refresh_do_not_stale_a_report(db, clock):
     assert after["status"] == "succeeded" and not after["report_stale"]
     assert before["version"] == after["version"]
     with db.transaction() as conn:
-        db._invalidate_work_analyses_for_source(conn, 10, digest)
+        conn.execute('UPDATE novel_texts SET text_hash=? WHERE novel_id=?', (digest, 10))
     assert not db.get_work_analysis_report(lease.run_id)["report_stale"]
 
 

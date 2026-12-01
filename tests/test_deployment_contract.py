@@ -1,7 +1,7 @@
 """部署契约一致性测试。
 
 deploy.sh 是原生 Linux Web 部署入口，自行内联生成 systemd unit；
-deploy/systemd/pixiv-novel-sync.service 仅由 scripts/install_server.sh
+deploy/systemd/pixiv-novel-bookmarks.service 仅由 scripts/install_server.sh
 （legacy timer 同步）安装使用。两者必须约定一致的运行用户与安装路径。
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICE_FILE = ROOT / "deploy" / "systemd" / "pixiv-novel-sync.service"
+SERVICE_FILE = ROOT / "deploy" / "systemd" / "pixiv-novel-bookmarks.service"
 INSTALL_SCRIPT = ROOT / "scripts" / "install_server.sh"
 
 
@@ -21,6 +21,15 @@ def _service_fields() -> dict[str, str]:
             key, value = line.split("=", 1)
             fields[key.strip()] = value.strip()
     return fields
+
+
+def test_timer_never_overwrites_web_service():
+    timer = SERVICE_FILE.with_suffix(".timer").read_text(encoding="utf-8")
+    script = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert f"Unit={SERVICE_FILE.name}" in timer
+    assert f"sudo cp deploy/systemd/{SERVICE_FILE.name}" in script
+    assert "sudo cp deploy/systemd/pixiv-novel-sync.service" not in script
+    assert script.index("is-active --quiet pixiv-novel-sync.timer") < script.index("sudo useradd")
 
 
 def test_service_user_matches_install_script_user() -> None:

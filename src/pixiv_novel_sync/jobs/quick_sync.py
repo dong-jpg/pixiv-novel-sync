@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from bisect import bisect_right
 from collections.abc import Callable
 from typing import Any
@@ -140,14 +142,21 @@ def run_scheduled_user_backup(
         enumerated_ids = set()
         recently_enumerated = set()
         complete_archive_ids = set()
+        gap_counts = {}
+        gap_retries = {}
         if include_private:
             records = db.conn.execute(
                 "SELECT key,json_extract(value_json,'$.completed_at'),json_extract(value_json,'$.last_enumerated_at'),"
-                "json_extract(value_json,'$.last_archive_complete'),json_extract(value_json,'$.cursor_version') FROM sync_watermarks "
+                "json_extract(value_json,'$.last_archive_complete'),json_extract(value_json,'$.cursor_version'),"
+                "json_array_length(value_json,'$.unavailable_ids'),json_extract(value_json,'$.content_retry_at') FROM sync_watermarks "
                 "WHERE sync_type='user_backup_page' AND key LIKE ?", (f"{owner}:%",)
             )
-            for key, completed_at, last_enumerated, archive_complete, version in records:
+            for key, completed_at, last_enumerated, archive_complete, version, gaps, retry_at in records:
                 author_id = int(key.split(":")[1])
+                if gaps and author_id in member_ids:
+                    gap_counts[author_id] = gaps
+                    if completed_at and version == CURSOR_VERSION and job_services._iso_age_days(completed_at) < 30:
+                        gap_retries[author_id] = retry_at or ""
                 if last_enumerated or completed_at:
                     enumerated_ids.add(author_id)
                     if version == CURSOR_VERSION and job_services._iso_age_days(last_enumerated or completed_at) < 30:
@@ -157,6 +166,8 @@ def run_scheduled_user_backup(
                 if version == CURSOR_VERSION and completed_at and job_services._iso_age_days(completed_at) < 30:
                     completed_ids.add(author_id)
             member_ids -= completed_ids
+            retry_now = datetime.now(timezone.utc).isoformat()
+            member_ids.update(author for author, due in gap_retries.items() if due <= retry_now)
         pending = [author for author in watermark.get("pending", []) if author in member_ids]
         resume_author = pending[0] if pending and (users_limit > 1 or not watermark.get("resumed_first")) else None
         rotating = user_ids[offset:] + user_ids[:offset]
@@ -179,7 +190,7 @@ def run_scheduled_user_backup(
         truncated = False
         incomplete = False
         incomplete_reasons: set[str] = set()
-        pages_read = boundary_pages = resumed_users = 0
+        pages_read = resumed_users = 0
         if batch and api is None:
             api = job_services._login(settings, stop_requested=stop_requested)
         for index, user_id in enumerate(batch):
@@ -193,17 +204,16 @@ def run_scheduled_user_backup(
                     total=len(batch),
                 )
             try:
-                stats = job_services.run_user_backup_task(
-                    settings,
-                    user_id,
-                    reporter=reporter,
-                    stop_requested=stop_requested,
-                    rebuild_catalog=False,
-                    scheduled_owner=owner,
-                    api=api,
-                    private_author=include_private and user_id not in public_ids,
-                    body_recheck_budget=max(0, 10 - totals["body_rechecks"]) if include_private else 0,
-                )
+                if user_id in gap_retries and user_id in completed_ids:
+                    retry_service = BookmarkNovelSyncService(api, db, FileStorage(settings), settings, stop_requested)
+                    stats = _retry_history_content(retry_service, owner, user_id, user_id not in public_ids)
+                else:
+                    stats = job_services.run_user_backup_task(
+                        settings, user_id, reporter=reporter, stop_requested=stop_requested,
+                        rebuild_catalog=False, scheduled_owner=owner, api=api,
+                        private_author=include_private and user_id not in public_ids,
+                        body_recheck_budget=max(0, 10 - totals["body_rechecks"]) if include_private else 0,
+                    )
             except InterruptedError:
                 stopped = True
                 break
@@ -219,12 +229,15 @@ def run_scheduled_user_backup(
                 if reporter is not None:
                     reporter.add_log("warning", f"用户 {user_id} 备份失败，已跳过: {exc}")
                 stats = {"incomplete": True, "aborted_reason": "user_backup_errors"}
-            if stats.get("more_pages") or stats.get("incomplete"):
+            if stats.get("history_verified") and not stats.get("more_pages"):
+                pending = [author for author in pending if author != user_id]
+            elif stats.get("more_pages") or stats.get("incomplete"):
                 pending = [author for author in pending if author != user_id] + [user_id]
             elif not stats.get("stopped") and user_id in pending:
                 pending.remove(user_id)
             pages_read += int(stats.get("pages_read", 0))
-            boundary_pages += int(stats.get("boundary_pages", 0))
+            if "unavailable_count" in stats:
+                gap_counts[user_id] = stats["unavailable_count"]
             resumed_users += int(bool(stats.get("resumed")))
             truncated = truncated or bool(stats.get("truncated"))
             if stats.get("aborted_reason") or stats.get("truncated") or (stats.get("incomplete") and not stats.get("more_pages")):
@@ -262,8 +275,11 @@ def run_scheduled_user_backup(
 
         # full_refresh_users：本轮里走「全部重抓」的作者数，其余作者只补没归档完整的
         result: dict[str, Any] = {**totals, "full_refresh_users": full_refresh_users, "stopped": stopped}
-        result.update(pages_read=pages_read, boundary_pages=boundary_pages, resumed_users=resumed_users, authors_with_more_pages=len(pending), users_total=total_users)
+        result.update(pages_read=pages_read, resumed_users=resumed_users, authors_with_more_pages=len(pending), users_total=total_users)
         if include_private:
+            result["history_missing_bodies"] = sum(gap_counts.values())
+            if result["history_missing_bodies"]:
+                result.update(incomplete=True, rotation_pending=True)
             result["authors_enumerated_30d"] = len(recently_enumerated.intersection(user_ids))
             result["authors_verified_30d"] = len(completed_ids.intersection(user_ids))
             result["authors_ever_enumerated"] = len(enumerated_ids.intersection(user_ids))
@@ -284,13 +300,61 @@ def run_scheduled_user_backup(
                     result.update(_rebuild_rescue_catalog(db, reporter))
 
         if reporter is not None:
-            level = "info" if result["stopped"] else ("warning" if incomplete else "success")
-            suffix = "已停止" if result["stopped"] else ("部分完成" if incomplete else "完成")
+            if result["stopped"]:
+                level, suffix = "info", "已停止"
+            elif incomplete or failed_novels or truncated:
+                level, suffix = "warning", "部分完成"
+            elif result.get("rotation_pending"):
+                level, suffix = "info", "完成（轮转待继续）"
+            else:
+                level, suffix = "success", "完成"
+            coverage = ""
+            if include_private:
+                coverage = (
+                    f", 近30天目录核验 {result['authors_verified_30d']}/{total_users} 位作者"
+                    f", 最近核验正文齐全 {result['authors_complete_at_last_scan']}/{total_users} 位作者"
+                )
+            if result.get("history_missing_bodies"):
+                coverage += f", 正文待补 {result['history_missing_bodies']} 篇"
             reporter.add_log(
                 level,
-                f"全量备份{suffix}: 同步 {totals['novels']} 本, "
-                f"跳过 {totals['skipped']} 本, 资源 {totals['assets_downloaded']} 个",
+                f"本轮作者备份{suffix}: 同步 {totals['novels']} 本, "
+                f"跳过 {totals['skipped']} 本, 资源 {totals['assets_downloaded']} 个{coverage}",
             )
         return result
     finally:
         db.close()
+
+
+def _retry_history_content(service, owner, author_id, private_author):
+    from datetime import timedelta
+    from ..rate_limiter import cancellable_sleep
+
+    key = f"{owner}:{author_id}"
+    state = service.db.get_watermark("user_backup_page", key)
+    missing = list(dict.fromkeys(state["unavailable_ids"]))
+    options = service.settings.sync
+    stats = {"novels": 0, "pages_read": 0, "history_verified": True}
+    batch = missing[:max(1, min(10, options.max_items_per_run or 10))]
+    remaining = missing[len(batch):]
+    for index, identity in enumerate(batch):
+        service._check_cancel()
+        if not service._archive_complete_on_disk(identity, options.download_assets):
+            counts = service._sync_novel(SimpleNamespace(id=identity), "private" if private_author else None,
+                                         options.download_assets, options.write_markdown, options.write_raw_text,
+                                         "user_backup", str(author_id))
+            for name, value in counts.items():
+                if type(value) is int:
+                    stats[name] = stats.get(name, 0) + value
+            if counts.get("failed") or counts.get("content_unavailable"):
+                remaining.append(identity)
+            if not counts.get("failed_cooldown") and index + 1 < len(batch):
+                cancellable_sleep(options.delay_seconds_between_items, service.stop_requested)
+    service._check_cancel()
+    state.update(unavailable_ids=remaining, last_archive_complete=not remaining,
+                 content_retry_at=(datetime.now(timezone.utc) + timedelta(days=7)).isoformat() if remaining else None)
+    service.db.update_watermark("user_backup_page", state, key)
+    stats.update(history_complete=not remaining, unavailable_count=len(remaining))
+    if remaining:
+        stats.update(incomplete=True, aborted_reason="history_content_unavailable")
+    return stats

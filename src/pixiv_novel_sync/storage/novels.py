@@ -338,18 +338,17 @@ class NovelsMixin:
         return int(row[0]) if row else 0
 
     def list_series_novel_texts(self, series_id: int) -> list[dict[str, Any]]:
-        """为 ai-writing 的系列导入保留：按创建时间列出系列正文。"""
-        rows = self.conn.execute(
-            """
-            SELECT nt.text_raw, nt.text_markdown, n.title, n.create_date
-            FROM novels n
-            LEFT JOIN novel_texts nt ON nt.novel_id = n.novel_id
-            WHERE n.series_id = ?
-            ORDER BY n.create_date ASC
-            """,
-            (series_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        """为写作导入复用阅读页的远端章序和发布日期回退顺序。"""
+        from ..sync.series_inventory import observed_order
+
+        with self.read_transaction() as connection:
+            order = {identity: index for index, identity in enumerate(observed_order(connection, series_id))}
+            rows = connection.execute(
+                """SELECT n.novel_id,nt.text_raw,nt.text_markdown,n.title,n.create_date
+                FROM novels n LEFT JOIN novel_texts nt USING(novel_id)
+                WHERE n.series_id=? ORDER BY n.create_date,n.novel_id""", (series_id,),
+            ).fetchall()
+        return [dict(row) for row in sorted(rows, key=lambda row: order.get(row["novel_id"], len(order)))]
 
     def delete_novel(self, novel_id: int) -> None:
         """删除小说及其相关数据"""

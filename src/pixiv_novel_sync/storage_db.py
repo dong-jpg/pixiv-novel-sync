@@ -129,6 +129,11 @@ class Database(
                 "(SELECT COUNT(*) FROM following_feed_pending WHERE owner_id=?) AS feed_pending", (owner_id,)
             ).fetchone())
             stats["users_count"] = len(members) if members is not None else None
+            heads = [self.get_watermark(f"following_feed:{owner_id}:{scope}") or {}
+                     for scope in ("public", "private")] if owner_id else []
+            stats["feed_discovery_pending"] = any(head.get("offset") for head in heads)
+            completed = [head.get("completed_at") for head in heads]
+            stats["feed_last_complete_at"] = min(completed) if completed and all(completed) else None
         return stats
 
     def collect_library_export(self) -> dict[str, Any]:

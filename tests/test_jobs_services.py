@@ -1075,7 +1075,7 @@ def test_run_user_backup_task_stops_before_syncing_next_page_and_closes_db(setti
         1: [SimpleNamespace(id=1011), SimpleNamespace(id=1012)],
         2: [SimpleNamespace(id=1013)],
     }
-    auth.api.parse_qs_results = {"page-2": {"user_id": 101, "page": 2}}
+    auth.api.parse_qs_results = {"page-2": {"user_id": 101, "offset": 2}}
     service_env["auth"] = auth
     monkeypatch.setattr(services, "PixivAuthManager", lambda pixiv_settings: auth)
     stop_calls = iter([False, False, False, False, True])
@@ -1198,9 +1198,9 @@ def test_run_user_backup_task_pagination_has_safety_limit(settings, service_env,
     result = services.run_user_backup_task(settings, user_id=202, reporter=reporter)
 
     api = created_auth["auth"].api
-    assert api.user_novels_calls == 200  # 默认兜底 200 页
+    assert api.user_novels_calls == 1
     assert result["stopped"] is False
-    assert any("翻页" in message for _level, message in reporter.logs)
+    assert result["aborted_reason"] == "upstream_error_page"
 
 
 def test_run_user_backup_task_page_cap_marks_truncated_and_incomplete(
@@ -1218,7 +1218,7 @@ def test_run_user_backup_task_page_cap_marks_truncated_and_incomplete(
         1: [SimpleNamespace(id=2021)],
         2: [SimpleNamespace(id=2022)],
     }
-    auth.api.parse_qs_results = {"page-2": {"user_id": 202, "page": 2}}
+    auth.api.parse_qs_results = {"page-2": {"user_id": 202, "offset": 1}}
     monkeypatch.setattr(services, "PixivAuthManager", lambda pixiv_settings: auth)
 
     reporter = DummyReporter()
@@ -1239,10 +1239,10 @@ def test_user_backup_production_combo_page_cap(tmp_path, monkeypatch):
 
         def user_novels(self, **query):
             self.user_novels_calls += 1
-            return SimpleNamespace(novels=[], next_url="loop")
+            return SimpleNamespace(novels=[SimpleNamespace(id=self.user_novels_calls)], next_url="more")
 
         def parse_qs(self, next_url):
-            return {"user_id": 202, "page": self.user_novels_calls} if next_url == "loop" else None
+            return {"user_id": 202, "offset": self.user_novels_calls} if next_url == "more" else None
 
     counting_api = CountingApi()
 
@@ -1269,7 +1269,7 @@ def test_user_backup_production_combo_page_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(
         services,
         "BookmarkNovelSyncService",
-        lambda api, db, storage, settings: SimpleNamespace(stop_requested=None),
+        lambda api, db, storage, settings: SimpleNamespace(stop_requested=None, _sync_novel=lambda *args, **kwargs: {}),
     )
     monkeypatch.setattr(services, "_lookup_user_name", lambda db, user_id: "测试作者")
     monkeypatch.setattr(services, "_load_full_refresh_marks", lambda db: {})

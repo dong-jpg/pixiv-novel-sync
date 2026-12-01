@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-from .utils_env import secure_atomic_write
+from .utils_env import secure_atomic_write, update_env_keys
 
 logger = logging.getLogger(__name__)
 
@@ -120,29 +120,11 @@ class OAuthManager:
 
     def save_to_env(self, refresh_token: str, user_id: int | None = None) -> None:
         env_path = self.env_path
-        env_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
         updates = {"PIXIV_REFRESH_TOKEN": refresh_token}
         if user_id is not None:
             updates["PIXIV_USER_ID"] = str(user_id)
-        result: list[str] = []
-        seen: set[str] = set()
-        for line in lines:
-            if "=" in line:
-                key, _ = line.split("=", 1)
-                if key in updates:
-                    result.append(f"{key}={updates[key]}")
-                    seen.add(key)
-                    continue
-            result.append(line)
-        for key, value in updates.items():
-            if key not in seen:
-                result.append(f"{key}={value}")
-        payload = ("\n".join(result) + "\n").encode("utf-8")
-        secure_atomic_write(env_path, payload)
+        update_env_keys(env_path, updates, writer=secure_atomic_write)
         os.environ["ENV_PATH"] = str(env_path)
-        for key, value in updates.items():
-            os.environ[key] = value
 
 
     def _build_login_url(self, state: str, code_challenge: str, callback_url: str) -> str:

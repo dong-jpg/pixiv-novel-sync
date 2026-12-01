@@ -22,7 +22,7 @@ class AuthorHistoryCursor:
         self.offset = self.state["offset"] if self.resumed else 0
         self.digest = self.state["pass_digest"] if self.resumed else _EMPTY_DIGEST
         self.previous_digest = self.state.get("previous_digest") if self.state.get("cursor_version") == CURSOR_VERSION else None
-        self.unavailable = set(self.state.get("unavailable_ids", [])) if self.resumed else set()
+        self.unavailable = set(self.state.get("unavailable_ids", []))
         self.enumerated = False
         self.verified = False
 
@@ -51,6 +51,7 @@ class AuthorHistoryCursor:
             "pass_digest": digest if next_offset is not None else _EMPTY_DIGEST,
             "previous_digest": digest if self.enumerated else self.previous_digest,
             "unavailable_ids": sorted(self.unavailable),
+            "content_retry_at": self.state.get("content_retry_at"),
             "completed_at": now if self.verified else None,
             "last_enumerated_at": now if self.enumerated else (self.state.get("last_enumerated_at") or self.state.get("completed_at")),
             "last_verified_at": now if self.verified else last_verified,

@@ -2238,8 +2238,23 @@ def test_userscript_fixture_list_scan_stays_bounded_while_dom_keeps_changing(res
     scans = page.evaluate("(started) => window.__listScans.map((at) => at - started)", started)
     first = sum(1 for at in scans if at < 15000)
     later = sum(1 for at in scans if 20000 <= at < 45000)
-    assert 5 <= first <= 20, f"前 15 秒扫描 {first} 次，观察器未工作或仍有冗余轮询"
-    assert 10 <= later < 40, f"20–45 秒扫描 {later} 次，观察器未工作或扫描失控"
+    assert 4 <= first <= 7, f"前 15 秒整页兜底扫描 {first} 次"
+    assert 7 <= later <= 10, f"20–45 秒局部变动触发了 {later} 次整页扫描"
+    page.close()
+
+
+def test_watchlist_reused_blank_is_rechecked_on_page_change(rescue_browser):
+    page = rescue_browser.new_page()
+    lookup = "https://pixiv.dongboapp.com/api/rescue/v1/lookup?series_ids=302"
+    pages = {f"/touch/ajax/watch_list/novel?p={number}": {"error": False, "body": {
+        "watchedSeriesIds": [str(identity)], "novelSeries": [{"id": "301"}] if number == 1 else []}}
+        for number, identity in [(1, 301), (2, 302)]}
+    _install_list_script(page, _watchlist_html([_watch_blank(301)]),
+                         {lookup: {"novels": [], "series": [_feed_series(302, 1)]}},
+                         {"pixivRescueToken": LIST_TOKEN}, path=FEED_PATHS["watchlist"], pixiv_json=pages)
+    page.wait_for_timeout(400)
+    page.evaluate("() => { history.pushState({}, '', '?p=2'); document.querySelector('[data-probe]').dataset.probe='302'; }")
+    page.locator('[data-pixiv-rescue="watch-card"][data-series-id="302"]').wait_for(timeout=8000)
     page.close()
 
 
