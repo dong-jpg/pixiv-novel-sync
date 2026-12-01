@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv 小说私人备份救援阅读
 // @namespace    https://pixiv.dongboapp.com/
-// @version      0.13.1
+// @version      0.14.0
 // @description  在 Pixiv 小说/系列明细页及收藏/追更列表页识别失效内容，从私人备份读取并标记救援内容；「好P友新作」tab 改为「拯救系列」，追更列表空白框原位替换为备份卡片。
 // @author       dong-jpg
 // @license      MIT
@@ -40,7 +40,7 @@
     const custom = String(GM_getValue('pixivRescueOrigin', '') || '').trim();
     return (custom || DEFAULT_API_ORIGIN).replace(/\/$/, '');
   }
-  const SCRIPT_VERSION = '0.13.1';
+  const SCRIPT_VERSION = '0.14.0';
   // Pixiv 手机站正文容器的 gothic 字体栈（2026-10-23 实测 #novel-text-container
   // 的内联 font-family，Aa 设置默认值）。阅读层正文用同一套，排版才能逐字对齐。
   const PIXIV_GOTHIC_FONT = '"Avenir Next",Avenir,"Source Sans","Noto Sans",Roboto,Verdana,"Pingfang SC","Hiragino Sans GB","Lantinghei SC","Source Han Sans CN","Noto Sans CJK SC","Microsoft Yahei",DengXian,YuGothic,"Hiragino Kaku Gothic Pro",Meiryo,"Source Han Sans","Source Han Sans JP","Noto Sans CJK JP","Pingfang TC","Pingfang HK","Hiragino Sans CNS","Lantinghei TC","Source Han Sans TW","Source Han Sans HK","Noto Sans CJK TC","Microsoft JhengHei","Apple SD Gothic Neo","Source Han Sans K","Source Han Sans KR","Noto Sans CJK KR","Malgun Gothic",sans-serif';
@@ -1691,8 +1691,18 @@
     if (entry.card.getAttribute(ROOT_ATTRIBUTE) === 'card-pending') entry.card.removeAttribute(ROOT_ATTRIBUTE);
   }
 
-  function collectBrokenCards() {
+  function collectBrokenCards(roots) {
     const broken = [];
+    function matching(selector) {
+      if (!roots) return document.querySelectorAll(selector);
+      const nodes = new Set();
+      roots.forEach(function (root) {
+        if (!root.isConnected) return;
+        if (root.matches(selector)) nodes.add(root);
+        root.querySelectorAll(selector).forEach(function (node) { nodes.add(node); });
+      });
+      return nodes;
+    }
 
     // source：从哪个节点读到的 ID（失效卡的链接，或无链接白块上带 data-gtm-value 的节点），回调复核用
     function register(card, id, type, source) {
@@ -1722,7 +1732,7 @@
     // 内层，href 相同），旧版在链接上打标记，第二个链接不认第一个，同一张卡
     // 注册两次、两个「已备份」徽标叠在同一张卡上（用户看到的挤压重影）。
     const handledCards = new Set();
-    document.querySelectorAll('a[href*="/novel/show.php?id="], a[href*="/novel/series/"]').forEach(function (link) {
+    matching('a[href*="/novel/show.php?id="], a[href*="/novel/series/"]').forEach(function (link) {
       // 脚本自己画的卡片/面板（见 OWN_UI_SELECTOR）不是 Pixiv 的失效卡；
       // .novel-series-thumbnail-detail 是 Pixiv 只给能显示的系列画的追更卡。追更不多时，
       // 健康卡的链接上查四层会连带旁边空白框的「该作品无法显示」且总字数不到 64，
@@ -1740,7 +1750,7 @@
 
     // 2) 无链接的白块：系列被删/隐藏时 Pixiv 不再渲染链接，但卡片上通常还留着
     //    data-gtm-value（作品 ID）之类的数据属性（列表项本身还没从收藏数据里消失）。
-    document.querySelectorAll('[data-gtm-value]').forEach(function (node) {
+    matching('[data-gtm-value]').forEach(function (node) {
       const value = String(node.getAttribute('data-gtm-value') || '').trim();
       if (!/^\d{3,12}$/.test(value)) return;
       if (node.closest(OWN_UI_SELECTOR)) return;
@@ -1846,8 +1856,8 @@
     handledCardIdentities.set(card, (isNovel ? 'novel:' : 'series:') + (isNovel ? match.novel_id : (match.series_id || match.novel_id)));
   }
 
-  function markBrokenCards() {
-    const found = collectBrokenCards();
+  function markBrokenCards(roots) {
+    const found = collectBrokenCards(roots);
     if (!found.length) {
       // 没识别到失效卡片 ≠ 一切正常：Token 缺失时旧版在这里静默 return，
       // 用户永远看不到配置提示。用一次轻量 lookup 探测 Token 状态（只发一次）。
@@ -1928,12 +1938,26 @@
     // MutationObserver 在卡片节点插入时立刻扫一轮，不必等下一个 3 秒 tick；
     // 观察器去抖，避免渲染风暴时重复扫描。
     if (!window.__pixivRescueObserver) {
-      const observer = new MutationObserver(function () {
-        if (listScanTimer !== null) return;
+      const dirty = new Set();
+      const observer = new MutationObserver(function (records) {
+        if (document.hidden) return;
+        records.forEach(function (record) {
+          const node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+          if (!node || node.closest(OWN_UI_SELECTOR)) return;
+          const card = node.closest('div.works-item,li,[data-gtm-value],a[href],.novel-series-not-viewable-detail');
+          if (card) dirty.add(card);
+          for (const added of record.addedNodes) {
+            if (added.nodeType === 1 && !added.closest(OWN_UI_SELECTOR)) dirty.add(added);
+          }
+        });
+        if (!dirty.size || listScanTimer !== null) return;
         listScanTimer = window.setTimeout(function () {
           listScanTimer = null;
-          if (!isBookmarksListPage() && !isWatchlistPage()) return;
-          scanListPage();
+          const roots = Array.from(dirty);
+          dirty.clear();
+          if (document.hidden || (!isBookmarksListPage() && !isWatchlistPage())) return;
+          markBrokenCards(roots);
+          if (isWatchlistPage()) { pruneWatchCards(); fillWatchListBlanks(); }
         }, 150);
       });
       observer.observe(document.body || document.documentElement, {
@@ -1944,6 +1968,7 @@
     if (!window.__pixivRescueListInterval) {
       window.__pixivRescueListInterval = window.setInterval(function () {
         if (!isBookmarksListPage() && !isWatchlistPage()) return;
+        if (document.hidden) return;
         scanListPage();
       }, 3000);
     }
@@ -2361,6 +2386,12 @@
   const watchInFlight = new Set();
   let watchRetryAt = 0;
 
+  function rememberWatch(map, key, value, limit) {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > limit) map.delete(map.keys().next().value);
+  }
+
   // 同源请求 Pixiv 自己的接口（与 pixivWorkState 一样带 Cookie）；同一页 30 秒内只取一次，
   // 失败也记下来，30 秒后再试
   function fetchWatchListPage(page) {
@@ -2375,7 +2406,7 @@
         return payload && payload.error === false && payload.body ? payload.body : null;
       })
       .catch(function () { return null; });
-    watchPageCache.set(page, { at: Date.now(), promise: promise });
+    rememberWatch(watchPageCache, page, { at: Date.now(), promise: promise }, 64);
     return promise;
   }
 
@@ -2429,19 +2460,22 @@
 
   // 已判定不填的空白框（年龄限制等非删除原因、备份里没有、服务端还没有卡片字段）：
   // 节点不变就不再为它请求，停在这一页时不会每 30 秒问一次 Pixiv
-  const watchSettledRoots = new WeakSet();
+  const watchSettledRoots = new WeakMap();
 
   function fillWatchListBlanks() {
     if (!isWatchlistPage()) return;
     const list = findWatchListContainer();
     if (!list) return;
+    const scope = cacheKeySuffix();
+    const context = scope + ':' + window.location.href;
     const open = Array.from(list.querySelectorAll('.novel-series-not-viewable-detail')).some(function (root) {
-      return !root.hasAttribute('data-pixiv-rescue-filled') && !watchSettledRoots.has(root);
+      const known = watchSettledRoots.get(root);
+      return !known || known.context !== context || Date.now() >= known.until;
     });
     if (!open) return;
     const page = pageParamFromUrl();
     fetchWatchListPage(page).then(function (body) {
-      if (!body || !isWatchlistPage() || pageParamFromUrl() !== page || !list.isConnected) return;
+      if (!body || !isWatchlistPage() || pageParamFromUrl() !== page || !list.isConnected || context !== cacheKeySuffix() + ':' + window.location.href) return;
       const slots = watchListSlots(list, body);
       if (!slots) return;
       const wanted = [];
@@ -2449,10 +2483,13 @@
         const card = slot.holder ? slot.holder.querySelector(':scope > [' + ROOT_ATTRIBUTE + '="watch-card"]') : null;
         if (slot.state !== 'deleted') {
           if (card) removeWatchCard(card);
-          if (slot.root) watchSettledRoots.add(slot.root);
+          if (slot.root) watchSettledRoots.set(slot.root, {context, until: Date.now() + WATCH_MISS_TTL_MS});
           return;
         }
-        if (card && card.getAttribute('data-series-id') === slot.id) return;
+        if (card && card.getAttribute('data-series-id') === slot.id && watchSettledRoots.get(slot.root)?.context === context) {
+          watchSettledRoots.set(slot.root, {context, until: Date.now() + WATCH_PAGE_TTL_MS});
+          return;
+        }
         if (card) removeWatchCard(card);
         wanted.push(slot);
       });
@@ -2460,9 +2497,12 @@
       const cachedEntries = wanted.length ? readLookupCache() : {};
       wanted.forEach(function (slot) {
         const item = watchSeriesItem(slot.id, cachedEntries);
-        const missing = watchMissing.has(slot.id) && Date.now() - watchMissing.get(slot.id) < WATCH_MISS_TTL_MS;
-        if (item && item.chapter_count !== undefined) insertWatchCard(slot, item);
-        else if (item || missing) watchSettledRoots.add(slot.root);
+        const cacheId = scope + ':' + slot.id;
+        const missing = watchMissing.has(cacheId) && Date.now() - watchMissing.get(cacheId) < WATCH_MISS_TTL_MS;
+        if (item && item.chapter_count !== undefined) {
+          insertWatchCard(slot, item);
+          watchSettledRoots.set(slot.root, {context, until: Date.now() + WATCH_PAGE_TTL_MS});
+        } else if (item || missing) watchSettledRoots.set(slot.root, {context, until: Date.now() + WATCH_MISS_TTL_MS});
         else unresolved.push(slot.id);
       });
       if (unresolved.length) lookupWatchSeries(unresolved);
@@ -2478,7 +2518,7 @@
 
   // 刚查回来的结果优先用（服务端还没升级、缺卡片字段时也不会每轮重查），其次读 10 分钟缓存
   function watchSeriesItem(id, cachedEntries) {
-    const fresh = watchFreshItems.get(id);
+    const fresh = watchFreshItems.get(cacheKeySuffix() + ':' + id);
     if (fresh && Date.now() - fresh.at < LOOKUP_CACHE_TTL_MS) return fresh.item;
     return readCachedLookup(cachedEntries, id, 'series');
   }
@@ -2486,23 +2526,27 @@
   function lookupWatchSeries(ids) {
     if (Date.now() < watchRetryAt) return;
     const now = Date.now();
+    const scope = cacheKeySuffix();
+    const cacheId = function (id) { return scope + ':' + id; };
     const pending = ids.filter(function (id) {
-      return !watchInFlight.has(id) && !(watchMissing.has(id) && now - watchMissing.get(id) < WATCH_MISS_TTL_MS);
+      return !watchInFlight.has(cacheId(id)) && !(watchMissing.has(cacheId(id)) && now - watchMissing.get(cacheId(id)) < WATCH_MISS_TTL_MS);
     }).slice(0, LOOKUP_BATCH_LIMIT);
     if (!pending.length) return;
-    pending.forEach(function (id) { watchInFlight.add(id); });
+    pending.forEach(function (id) { watchInFlight.add(cacheId(id)); });
     apiGet(buildLookupPath(new Set(), new Set(pending))).then(function (data) {
-      pending.forEach(function (id) { watchInFlight.delete(id); });
+      pending.forEach(function (id) { watchInFlight.delete(cacheId(id)); });
+      if (scope !== cacheKeySuffix()) return;
       const found = new Set();
       (data.series || []).forEach(function (item) {
         found.add(String(item.series_id));
-        watchFreshItems.set(String(item.series_id), { at: Date.now(), item: item });
+        rememberWatch(watchFreshItems, cacheId(item.series_id), { at: Date.now(), item: item }, 400);
       });
       cacheLookupResults([], data.series);
-      pending.forEach(function (id) { if (!found.has(id)) watchMissing.set(id, Date.now()); });
+      pending.forEach(function (id) { if (!found.has(id)) rememberWatch(watchMissing, cacheId(id), Date.now(), 400); });
       fillWatchListBlanks();
     }, function (error) {
-      pending.forEach(function (id) { watchInFlight.delete(id); });
+      pending.forEach(function (id) { watchInFlight.delete(cacheId(id)); });
+      if (scope !== cacheKeySuffix()) return;
       watchRetryAt = Date.now() + WATCH_RETRY_MS;
       const kind = error && error.message;
       if (kind === 'missing_token' || kind === 'unauthorized' ||

@@ -159,6 +159,11 @@ def _run_direct_sync_task(
             stop_requested=stop_requested,
         )
 
+        catalog_journal = task_type == "subscribed_series" and hasattr(db, 'get_rescue_catalog_meta')
+        rebuild_pending = False
+        if catalog_journal:
+            rebuild_pending = bool(db.get_watermark('series_catalog_dirty') or db.get_rescue_catalog_meta() is None)
+            db.update_watermark('series_catalog_dirty', {'pending': True})
         if task_type == "following_users":
             return service.sync_following_lists(progress_callback=progress_callback)
         if task_type == "following_novels":
@@ -184,8 +189,13 @@ def _run_direct_sync_task(
             raise InterruptedError("Task stopped by user")
         if claim_finalization is not None and not claim_finalization():
             raise InterruptedError("Task stopped by user")
-        if task_type != "following_novels" or _catalog_inputs_changed(stats):
+        if (_catalog_inputs_changed(stats) or stats.get('catalog_changed') or rebuild_pending
+                or task_type == 'subscribed_series' and (not catalog_journal or stats.get('failed'))):
             stats.update(_rebuild_rescue_catalog(db, _job_reporter_from_context(context)))
+            if catalog_journal and 'rescue_catalog_items' in stats:
+                db.update_watermark('series_catalog_dirty', {})
+        elif catalog_journal:
+            db.update_watermark('series_catalog_dirty', {})
         return stats
     finally:
         db.close()

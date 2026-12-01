@@ -84,3 +84,15 @@ def needs_refresh(db, novel_id, days):
         return checked < datetime.now(timezone.utc) - timedelta(days=days)
     except (ValueError, TypeError, AttributeError):
         return True
+
+
+def pending_series_retries(db):
+    return {int(row[0]) for row in db.conn.execute(
+        "SELECT key FROM sync_watermarks WHERE sync_type='series_content_retry' "
+        "AND julianday(json_extract(value_json,'$.retry_at'))>julianday('now')")}
+
+
+def defer_series_content(db, novel_id):
+    db.update_watermark('series_content_retry', {
+        'retry_at': (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
+    }, str(novel_id))

@@ -7,7 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 from ..models import SourceRecord
 from ..rate_limiter import cancellable_sleep
 from .following_snapshot import read_following_snapshot
-from .utils import response_is_pixiv_error_page, response_is_auth_failed, response_is_rate_limited
+from .pages import required_field
+from .utils import positive_pixiv_id, response_is_pixiv_error_page, response_is_auth_failed, response_is_rate_limited
 
 
 def _field(value, name, default=None):
@@ -46,6 +47,7 @@ def sync_updates(service, progress_callback=None):
     stats = {"novels": 0, "skipped": 0, "failed": 0, "feed_pages": 0, "following_snapshot_used": True}
     failures = set()
     members = {}
+    failed_membership_refresh = False
     for restrict in ("public", "private"):
         check_cancel()
         users = read_following_snapshot(service.db, owner, restrict)
@@ -100,8 +102,8 @@ def sync_updates(service, progress_callback=None):
                 incomplete("following_feed_unavailable")
                 break
             try:
-                identifiers = [int(_field(novel, "id")) for novel in novels]
-                author_ids = [int(_field(_field(novel, "user"), "id")) for novel in novels]
+                identifiers = [positive_pixiv_id(_field(novel, "id")) for novel in novels]
+                author_ids = [positive_pixiv_id(_field(_field(novel, "user"), "id")) for novel in novels]
                 if (any(value <= 0 or value > 2**63 - 1 for value in identifiers + author_ids)
                         or len(set(identifiers)) != len(identifiers)):
                     raise ValueError
@@ -120,6 +122,7 @@ def sync_updates(service, progress_callback=None):
                 stats["following_snapshot_used"] = False
                 users = read_following_snapshot(service.db, owner, restrict)
                 if refreshed.get("incomplete") or users is None:
+                    failed_membership_refresh = True
                     incomplete("following_snapshot_unavailable")
                     break
                 members[restrict] = {user.id for user in users}
@@ -133,8 +136,8 @@ def sync_updates(service, progress_callback=None):
                             "INSERT OR IGNORE INTO following_feed_pending(owner_id,novel_id,author_id,scope) VALUES(?,?,?,?)",
                             (owner, novel_id, author_id, restrict),
                         )
-            next_url = _field(response, "next_url")
             try:
+                next_url = required_field(response, "next_url")
                 next_offset = _next_offset(next_url, offset, restrict) if next_url is not None else None
                 if next_offset is not None and not novels:
                     raise ValueError
@@ -147,6 +150,7 @@ def sync_updates(service, progress_callback=None):
                 break
             overlap = next((identity for identity in scan_head if identity in identifiers), None)
             checkpoint = {"head_ids": list(previous_head), "offset": next_offset,
+                          "completed_at": state.get("completed_at"),
                           "scan_head": current_head, "anchor_ids": identifiers, "anchor_offset": offset}
             service.db.update_watermark(key, checkpoint)
             if overlap is not None and state.get("offset") and state.get("anchor_ids"):
@@ -169,7 +173,7 @@ def sync_updates(service, progress_callback=None):
     for row in pending:
         check_cancel()
         novel_id, author_id, scope = row
-        if author_id not in all_members and len(members) < 2:
+        if author_id not in all_members and (len(members) < 2 or failed_membership_refresh):
             continue
         counters = {}
         if author_id in all_members and service._archive_complete_on_disk(novel_id, settings.download_assets):

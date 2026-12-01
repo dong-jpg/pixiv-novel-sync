@@ -40,6 +40,12 @@ config/config.yaml.bak
 *.sqlite-shm
 *.sqlite3-wal
 *.sqlite3-shm
+*.db-journal
+*.sqlite-journal
+*.sqlite3-journal
+/config/config.yaml.bak.*
+/audit*.log
+/backup*.tar.zst
 
 # Local agent state
 /.claude/

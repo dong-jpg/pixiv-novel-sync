@@ -62,6 +62,12 @@ class SeriesMixin:
         )
         self._commit_if_needed()
 
+    def rescue_series_signature(self, series_id):
+        row = self.conn.execute("""SELECT s.title,s.description,s.user_id,s.cover_url,s.total_novels,
+            s.is_subscribed,s.status,u.name FROM series s LEFT JOIN users u USING(user_id)
+            WHERE s.series_id=?""", (series_id,)).fetchone()
+        return tuple(row) if row else None
+
     def repair_blank_series_titles(self) -> int:
         """用已归档小说的系列信息修复空标题，避免追更列表显示未命名系列。"""
         cursor = self.conn.execute(

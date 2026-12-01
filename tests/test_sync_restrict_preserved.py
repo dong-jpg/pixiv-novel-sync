@@ -145,7 +145,7 @@ def test_new_novel_without_bookmark_context_lands_in_public_tree(tmp_path: Path)
 def test_only_bookmark_and_private_following_pass_an_explicit_restrict() -> None:
     offenders: list[str] = []
     call_sites = 0
-    for relative in ("sync_engine.py", "jobs/services.py"):
+    for relative in ("sync_engine.py", "jobs/services.py", "sync/subscribed_series.py", "sync/following_updates.py", "jobs/quick_sync.py"):
         path = SRC_ROOT / relative
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
@@ -157,8 +157,9 @@ def test_only_bookmark_and_private_following_pass_an_explicit_restrict() -> None
             arg = node.args[1]
             is_restrict_var = isinstance(arg, ast.Name) and arg.id == "restrict"
             is_none = isinstance(arg, ast.Constant) and arg.value is None
-            is_private_backup = relative == "jobs/services.py" and ast.unparse(arg) == "'private' if private_author else None"
-            if not (is_restrict_var or is_none or is_private_backup):
+            is_private_backup = relative in ("jobs/services.py", "jobs/quick_sync.py") and ast.unparse(arg) == "'private' if private_author else None"
+            is_private_following = relative == "sync/following_updates.py" and ast.unparse(arg) == "requested_scope"
+            if not (is_restrict_var or is_none or is_private_backup or is_private_following):
                 offenders.append(f"{relative}:{node.lineno} {ast.unparse(arg)}")
     assert offenders == []
     assert call_sites >= 4  # 收藏、关注扫描、追更章节、全量备份

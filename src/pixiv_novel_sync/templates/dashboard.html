@@ -15,7 +15,7 @@
       <div class="library-page-header dashboard-overview">
         <div class="min-w-0">
           <h1 class="text-xl font-bold text-gray-900 leading-tight">控制台</h1>
-          <p class="text-xs library-muted mt-1">推荐、归档与同步状态<span v-if="stats.feed_pending"> · 新作待归档 {{ stats.feed_pending.toLocaleString() }} 篇</span></p>
+          <p class="text-xs library-muted mt-1">推荐、归档与同步状态<span v-if="stats.feed_discovery_pending"> · 新作历史页待续扫</span><span v-if="stats.feed_pending || stats.feed_discovery_pending"> · 新作待归档 {{ stats.feed_pending.toLocaleString() }} 篇</span><span v-if="stats.feed_last_complete_at"> · 最近扫完 {{ new Date(stats.feed_last_complete_at).toLocaleString() }}</span></p>
         </div>
 
         <div class="dashboard-stats">
@@ -213,6 +213,8 @@
               series_count: s.series_count || 0,
               pending_count: s.pending_count || 0,
               feed_pending: s.feed_pending || 0,
+              feed_discovery_pending: s.feed_discovery_pending === true,
+              feed_last_complete_at: s.feed_last_complete_at || null,
             };
 
             if (data.latest_job) {

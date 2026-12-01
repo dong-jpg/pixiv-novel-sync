@@ -13,7 +13,7 @@ from .invocation import InvocationValidationError
 from .invocation_planner import InvocationPlan, plan_from_payload, plan_to_payload, validate_plan
 
 if TYPE_CHECKING:
-    from .model_router import ModelCandidate
+    from .route_snapshot import ModelCandidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +46,7 @@ def planned_snapshot_payload(snapshot: PlannedCandidateSnapshot) -> dict[str, An
 
 
 def freeze_plan(agent_config_hash: str, binding_version: int, plan: InvocationPlan) -> PlannedCandidateSnapshot:
-    from .model_router import ModelCandidate
+    from .route_snapshot import ModelCandidate
 
     validate_plan(plan)
     if (not isinstance(agent_config_hash, str)
@@ -67,7 +67,7 @@ def freeze_plan(agent_config_hash: str, binding_version: int, plan: InvocationPl
 
 
 def planned_snapshot_from_payload(payload, expected_hash) -> PlannedCandidateSnapshot:
-    from .model_router import ModelRouteConflictError, ModelRouter
+    from .route_snapshot import ModelRouteConflictError, candidate_snapshot_from_payload
 
     expected_fields = {"version", "agent_config_hash", "binding_version", "candidates", "plan"}
     if (not isinstance(payload, Mapping) or set(payload) != expected_fields
@@ -78,7 +78,7 @@ def planned_snapshot_from_payload(payload, expected_hash) -> PlannedCandidateSna
         raise InvocationValidationError("invalid_snapshot", "Version-two snapshot digest mismatch")
     try:
         v1_fields = {key: payload[key] for key in ("agent_config_hash", "binding_version", "candidates")}
-        legacy = ModelRouter.candidate_snapshot_from_payload(v1_fields, _digest(v1_fields))
+        legacy = candidate_snapshot_from_payload(v1_fields, _digest(v1_fields))
         plan = plan_from_payload(payload["plan"])
         rebuilt = freeze_plan(legacy.agent_config_hash, legacy.binding_version, plan)
         if planned_snapshot_payload(rebuilt) != dict(payload) or rebuilt.snapshot_hash != expected_hash:

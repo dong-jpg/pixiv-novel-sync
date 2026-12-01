@@ -113,7 +113,7 @@ pixiv-novel-sync sync bookmark following_novels subscribed_series
 
 Linux Web 部署入口是 [deploy.sh](deploy.sh)，使用 APT、Nginx 与 systemd，并配置虚拟环境。执行前先审阅脚本并备份；新安装默认 main（可设 `PIXIV_BRANCH=ai-writing`）。更新保留当前分支，只从 `origin/main` 或 `origin/ai-writing` 快进，有未提交代码或分叉时中止。[update.sh](update.sh)保留配置与旧提交记录，并核对本机健康接口；它不代替数据库和归档备份。
 
-[scripts/install_server.sh](scripts/install_server.sh) 仅保留给旧 timer 同步部署，不是新版 Web 入口。
+[scripts/install_server.sh](scripts/install_server.sh) 仅用于独立 timer 同步，安装 `pixiv-novel-bookmarks.service/timer`，不覆盖 Web 服务。旧版同名 timer 需先确认任务结束并停止、禁用，再迁移；同一书库只保留一个自动同步入口。
 
 - **公网访问**：公网或反向代理部署必须为 `DASHBOARD_TOKEN` 设置强随机访问密码，并使用 HTTPS；留空时仅允许本机访问。HTTPS 下显式配置 `PIXIV_COOKIE_SECURE=1`，不要在公网关闭 Secure cookie。
 - **访客首页**：配置访问密码后，`/` 与 `/dashboard` 的访客入口直接显示，无需 JavaScript、Vue 或登录跳转。打开设置、私人书库或控制台内容时才要求登录；私人正文、偏好、任务接口继续受保护。救援 API 使用独立 Bearer Token，不需要先登录网站。

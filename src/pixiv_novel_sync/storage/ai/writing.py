@@ -134,7 +134,7 @@ class AiWritingMixin:
 
     def list_ai_chapter_refs(self, project_id: int) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT id, chapter_number FROM ai_chapters WHERE project_id = ? ORDER BY chapter_number ASC",
+            "SELECT id, chapter_number, title FROM ai_chapters WHERE project_id = ? ORDER BY chapter_number ASC",
             (project_id,),
         ).fetchall()
         return [dict(row) for row in rows]

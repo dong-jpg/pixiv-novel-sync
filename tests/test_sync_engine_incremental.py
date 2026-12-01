@@ -795,7 +795,7 @@ def test_sync_subscribed_series_marks_truncated_when_page_limit_reached(tmp_path
                     "content_count": 60,
                 },
                 "novels": [{"id": 1000 + self.calls}],
-                "next_url": f"https://example.invalid/next?last_order={self.calls}",
+                "next_url": f"https://app-api.pixiv.net/v2/novel/series?last_order={self.calls}",
             }
 
         def parse_qs(self, url):
@@ -1486,8 +1486,8 @@ def test_following_list_pagination_keeps_self_referencing_loop_guard(tmp_path: P
 
     stats = service.sync_following_novels(users_limit=5)
 
-    assert api.following_calls == sync_engine.FOLLOWING_LIST_MAX_PAGES
-    assert stats["incomplete"] is True  # 触顶必须暴露出来
+    assert api.following_calls == 1
+    assert stats["incomplete"] is True
 
 
 def test_sync_following_list_stores_users_beyond_page_cap(tmp_path: Path) -> None:
@@ -1694,7 +1694,7 @@ def test_series_pagination_walks_past_generic_cap(tmp_path: Path, monkeypatch) -
                     "content_count": 60,
                 },
                 "novels": [{"id": 1000 + self.calls}],
-                "next_url": f"https://example.invalid/next?last_order={self.calls}",
+                "next_url": f"https://app-api.pixiv.net/v2/novel/series?last_order={self.calls}",
             }
 
         def parse_qs(self, url):
@@ -1722,10 +1722,11 @@ def test_series_pagination_walks_past_generic_cap(tmp_path: Path, monkeypatch) -
 
 def test_series_pagination_source_uses_dedicated_resolver() -> None:
     """章节分页必须调用 _resolve_series_max_pages，而不是直读 max_pages_per_run。"""
-    source = Path(sync_engine.__file__).read_text(encoding="utf-8")
+    from pixiv_novel_sync.sync import subscribed_series
+    source = Path(subscribed_series.__file__).read_text(encoding="utf-8")
 
-    assert "series_safety_limit = _resolve_series_max_pages(self.settings)" in source
-    assert "series_safety_limit = self.settings.sync.max_pages_per_run" not in source
+    assert "series_safety_limit = _resolve_series_max_pages(service.settings)" in source
+    assert "series_safety_limit = service.settings.sync.max_pages_per_run" not in source
 
 
 def test_every_incomplete_marker_declares_why() -> None:
@@ -1739,7 +1740,9 @@ def test_every_incomplete_marker_declares_why() -> None:
     源码断言而不是行为断言：这是个"新增代码时别忘了"的约束，只有 grep 才拦得住
     下一个补 incomplete 的人。
     """
-    source = Path(sync_engine.__file__).read_text(encoding="utf-8").splitlines()
+    from pixiv_novel_sync.sync import subscribed_series
+    source = (Path(sync_engine.__file__).read_text(encoding="utf-8") + '\n' +
+              Path(subscribed_series.__file__).read_text(encoding="utf-8")).splitlines()
 
     marker_lines = [i for i, line in enumerate(source) if 'stats["incomplete"] = True' in line]
     assert len(marker_lines) >= 10, "incomplete 站点数量骤降，断言该更新了"

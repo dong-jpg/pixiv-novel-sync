@@ -201,6 +201,38 @@ test('actual Agent preflight submits only the displayed saved messages and expli
   m.state.setPreflightOverride('temperature', false); assert.deepEqual(plain(m.state.preflightOverrides()), {});
   m.unmount(); assert.equal(m.state.preflightText.value, '');
 });
+test('backup result keeps author coverage separate from successful rotation', () => {
+  const mounted = mount('dashboard_logs.html');
+  const result = mounted.state.formatResult({status: 'succeeded', stats: {
+    users_total: 258, authors_verified_30d: 2, authors_complete_at_last_scan: 2,
+    authors_with_more_pages: 4, rotation_pending: true,
+  }});
+  assert.match(result, /近30天目录核验 2\/258 位作者/);
+  assert.match(result, /最近核验正文齐全 2\/258 位作者/);
+  assert.match(result, /4 位作者待续页/);
+  assert.match(result, /轮转中/);
+  mounted.unmount();
+});
+test('partial backup result preserves zero coverage and content gaps', () => {
+  const mounted = mount('dashboard_logs.html');
+  const result = mounted.state.formatResult({status: 'partial', stats: {
+    users_total: 5, authors_verified_30d: 0, authors_complete_at_last_scan: 0,
+    history_missing_bodies: 3, incomplete: true,
+  }});
+  assert.match(result, /本轮未完成/);
+  assert.match(result, /近30天目录核验 0\/5 位作者/);
+  assert.match(result, /最近核验正文齐全 0\/5 位作者/);
+  assert.match(result, /正文待补 3 篇/);
+  assert.doesNotMatch(mounted.state.formatResult({status: 'succeeded', stats: {novels: 2}}), /目录核验|正文齐全/);
+  mounted.unmount();
+});
+test('partial series result shows a detail failure without inventing an abort reason', () => {
+  const mounted = mount('dashboard_logs.html');
+  const result = mounted.state.formatResult({status: 'partial', stats: {series_detail_errors: 1}});
+  assert.match(result, /1 个系列详情获取失败/);
+  assert.doesNotMatch(result, /限流|认证失败|中止/);
+  mounted.unmount();
+});
 test('actual logs project v1/v2/unavailable plans and never enable continuation', async () => {
   const m = mount('dashboard_logs.html');
   for (const fields of [{snapshot_version: 1, prompt_budget: {input_budget: 700}},

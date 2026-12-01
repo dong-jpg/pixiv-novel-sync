@@ -28,7 +28,7 @@ def test_equal_series_counts_still_check_chapter_identity_and_files(tmp_path, mo
             if case == "paged_replacement":
                 if kwargs:
                     return {"novels": [{"id": 503}], "next_url": None}
-                first.update(novels=[{"id": 501}], next_url="next")
+                first.update(novels=[{"id": 501}], next_url="https://app-api.pixiv.net/v2/novel/series?last_order=1")
             return first
 
         def parse_qs(self, url):
@@ -63,7 +63,7 @@ def test_invalid_series_continuation_is_incomplete(tmp_path, monkeypatch):
             if kwargs:
                 return None
             return {"novel_series_detail": {"title": "Series", "content_count": 2},
-                    "novels": [{"id": 501}], "next_url": "next"}
+                    "novels": [{"id": 501}], "next_url": "https://app-api.pixiv.net/v2/novel/series?last_order=1"}
 
         def parse_qs(self, url):
             return {"last_order": "1"}

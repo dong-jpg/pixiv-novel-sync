@@ -116,7 +116,7 @@ def test_series_next_page_error_counts_as_truncated(tmp_path, monkeypatch) -> No
                         "content_count": 60,
                     },
                     "novels": [{"id": 1001}],
-                    "next_url": "https://example.invalid/next?last_order=1",
+                    "next_url": "https://app-api.pixiv.net/v2/novel/series?last_order=1",
                 })
             return JsonDict(_RATE_LIMIT_PAGE)
 

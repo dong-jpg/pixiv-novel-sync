@@ -2299,7 +2299,7 @@ class AIProjectsMixin:
 
         db = self._db()
         try:
-            chapters = db.list_ai_chapters(project_id)
+            chapters = db.list_ai_chapter_refs(project_id)
         finally:
             db.close()
         allowed = {int(ch["id"]): ch for ch in chapters}

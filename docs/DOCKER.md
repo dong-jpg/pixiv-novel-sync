@@ -74,7 +74,7 @@ docker compose up -d
 
 ## 从原服务器迁移
 
-1. 在旧站关闭自动同步，等正在运行的同步/导出/AI 任务结束或明确取消。停止旧 Web 服务和旧同步 timer，防止两边同时运行。不要把尚未确认结果的 AI 调用当作可以免费重试；原有预算、用量和检查点继续保留。
+1. 在旧站关闭自动同步，等正在运行的同步/导出/AI 任务结束或明确取消。停止旧 Web 服务和旧同步 timer，防止两边同时运行。独立 timer 新名称为 `pixiv-novel-bookmarks.timer`，早期安装为 `pixiv-novel-sync.timer`；按实际安装核对。不要把尚未确认结果的 AI 调用当作可以免费重试；原有预算、用量和检查点继续保留。
 2. 若以前安装过远程执行，在对应主机停止并禁用 `pixiv-remote-controller`、`pixiv-remote-worker`、`pixiv-remote-egress` 和 `pixiv-remote-gc.timer`。源码更新不会替你关闭已部署服务或取消云平台计费；云机退订/删除另行处理。
 3. 停止所有写入后，一致备份原 `.env`、`config/config.yaml` 和完整数据目录。SQLite 的 `-wal`、`-shm` 如存在要与数据库一起保留，不能只复制运行中的 `.db`。AI 分析产物、回收站和书库附件也在数据目录中。
 4. 将原 `.env` 放到 NAS 的 `config/.env`，原 YAML 放到 `config/config.yaml`，数据目录按原结构放到 `data/`。保留 `PIXIV_FLASK_SECRET`、AI 密钥及救援相关密钥。旧 `sync.pixiv_execution` 与 `PIXIV_REMOTE_*` / `INSTABOX_API_KEY` 已失效，可以移除；旧值不会恢复云端执行，保存同步设置时会清理 `pixiv_execution`。

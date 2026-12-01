@@ -1,6 +1,6 @@
 # 项目文档索引
 
-**最近更新：2026-11-27**
+**最近更新：2026-11-30**
 
 当前能力和验证边界看 [项目现状](STATUS.md)，开发任务、依赖与验收标准看 [修复与优化实施计划](IMPLEMENTATION_PLAN.md)。
 
@@ -15,6 +15,7 @@ main 提供本地归档、同步、阅读、推荐、救援、作品分析、偏
 | [模型路由指南](MODEL_ROUTING_GUIDE.md) | Provider、模型目录、模型池、调用预算 |
 | [偏好学习指南](PREFERENCE_LEARNING_GUIDE.md) | 作品报告、读后评价、AI 偏好 / XP 画像、全库批次与持续自动分析 |
 | [NAS / Docker 部署](DOCKER.md) | 单容器运行、目录权限、网络、备份与旧服务器迁移 |
+| [旧远程执行迁移](REMOTE_EXECUTION.md) | 退役说明与旧服务停用入口 |
 | [阅读进度同步](READING_PROGRESS_SYNC.md) | 服务端版本、自动保存、离线记录、跨设备冲突与重置 |
 | [实施计划](IMPLEMENTATION_PLAN.md) | 当前修复、性能优化、本地执行与 NAS 部署验收 |
 

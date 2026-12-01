@@ -105,6 +105,8 @@ def test_scheduled_backup_resumes_third_page_and_retries_failed_page(backup_case
     first = run_backup(backup_case, "scheduled")
     assert first["authors_with_more_pages"] == 1 and first["rotation_pending"]
     assert _task_log_status_for_stats(first) == "succeeded"
+    assert backup_case.logs[-1][0] == "info"
+    assert "本轮作者备份完成（轮转待继续）" in backup_case.logs[-1][1]
     backup_case.failed_ids = {3}
     second = run_backup(backup_case, "scheduled")
     assert second["failed"] == 1 and _task_log_status_for_stats(second) == "partial"
@@ -161,6 +163,48 @@ def test_scheduled_history_skips_completed_authors_and_reconciles_after_thirty_d
     finally:
         db.close()
     assert quick_sync.run_scheduled_user_backup(backup_case.settings, include_private=True)["pages_read"] == 1
+
+
+def test_backup_summary_does_not_claim_all_authors_complete(backup_case):
+    backup_case.settings.sync.user_backup_users_per_run = 1
+    db = Database(backup_case.settings.storage.db_path)
+    try:
+        save_following_snapshot(db, 99, [SimpleNamespace(id=1), SimpleNamespace(id=2)])
+    finally:
+        db.close()
+    result = quick_sync.run_scheduled_user_backup(
+        backup_case.settings, reporter=backup_case.reporter, include_private=True,
+    )
+    assert _task_log_status_for_stats(result) == "succeeded"
+    summary = backup_case.logs[-1][1]
+    assert "本轮作者备份完成" in summary
+    assert "近30天目录核验 1/2 位作者" in summary
+    assert "最近核验正文齐全 1/2 位作者" in summary
+    assert "全量备份完成" not in summary
+
+
+def test_backup_summary_keeps_content_gap_during_cooldown(backup_case, monkeypatch):
+    from pixiv_novel_sync.pixiv_fetch import PixivFetchError
+
+    def unavailable(self, *args, **kwargs):
+        raise PixivFetchError("content_unavailable")
+
+    monkeypatch.setattr(BookmarkNovelSyncService, "_sync_novel_inner", unavailable)
+    first = quick_sync.run_scheduled_user_backup(
+        backup_case.settings, reporter=backup_case.reporter, include_private=True,
+    )
+    assert _task_log_status_for_stats(first) == "partial"
+    quiet = quick_sync.run_scheduled_user_backup(
+        backup_case.settings, reporter=backup_case.reporter, include_private=True,
+    )
+    assert quiet["pages_read"] == 0
+    assert _task_log_status_for_stats(quiet) == "succeeded"
+    level, summary = backup_case.logs[-1]
+    assert level == "info"
+    assert "本轮作者备份完成（轮转待继续）" in summary
+    assert "近30天目录核验 1/1 位作者" in summary
+    assert "最近核验正文齐全 0/1 位作者" in summary
+    assert "正文待补 5 篇" in summary
 
 
 def test_history_reconciliation_keeps_last_completed_observation(backup_case, monkeypatch):

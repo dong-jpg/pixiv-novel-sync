@@ -12,7 +12,8 @@ from pixiv_novel_sync.models import SourceRecord
 from pixiv_novel_sync.storage_db import Database, prepare_schema
 from pixiv_novel_sync.storage_files import FileStorage
 from pixiv_novel_sync.sync.author_history import AuthorHistoryCursor
-from pixiv_novel_sync.sync.utils import apply_pixiv_retry_patch, next_user_page_query, positive_pixiv_id, response_is_pixiv_error_page, response_is_rate_limited
+from pixiv_novel_sync.sync.pages import as_object, field, read_list_page
+from pixiv_novel_sync.sync.utils import apply_pixiv_retry_patch, next_user_page_query, response_is_pixiv_error_page, response_is_rate_limited
 from pixiv_novel_sync.sync_engine import (
     BookmarkNovelSyncService,
     SyncAuthFailed,
@@ -237,6 +238,7 @@ def run_user_backup_task(
         if scheduled_owner is not None:
             max_pages = min(max_pages, 2)
         page_count = 0
+        seen_page_ids = set()
 
         _report_progress(reporter, phase="user_backup", current=0, total=0, current_novel=user_name, author=user_name)
 
@@ -264,7 +266,7 @@ def run_user_backup_task(
             if response_is_rate_limited(result):
                 rate_limited = True
                 break
-            if response_is_pixiv_error_page(result) or not isinstance(getattr(result, "novels", None), (list, tuple)):
+            if response_is_pixiv_error_page(result) or not isinstance(field(result, "novels"), (list, tuple)):
                 from pixiv_novel_sync.web.utils import _is_auth_error, _pixiv_error_text
 
                 if _is_auth_error(_pixiv_error_text(result)):
@@ -282,18 +284,20 @@ def run_user_backup_task(
                 _report_log(reporter, "error", message)
                 total_failed_page = True
                 break
-            novels = getattr(result, "novels", []) or []
             page_offset = next_query.get("offset", 0)
-            if history is not None:
-                try:
-                    next_url = result["next_url"] if isinstance(result, dict) else result.next_url
-                    following_query = next_user_page_query(api, next_url, next_query)
-                    following_offset = following_query["offset"] if following_query else None
-                    page_ids = [positive_pixiv_id(novel.id) for novel in novels]
+            try:
+                items, page_ids, next_url = read_list_page(result, "novels")
+                novels = [as_object(item) for item in items]
+                following_query = next_user_page_query(api, next_url, next_query)
+                following_offset = following_query["offset"] if following_query else None
+                if seen_page_ids.intersection(page_ids):
+                    raise ValueError("作者列表跨页重复")
+                seen_page_ids.update(page_ids)
+                if history is not None:
                     history.verify(page_offset, page_ids, following_offset)
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    total_failed_page = True
-                    break
+            except (AttributeError, KeyError, TypeError, ValueError):
+                total_failed_page = True
+                break
             total_seen += len(novels)
             for novel in novels:
                 if stop_requested is not None and stop_requested():
@@ -308,6 +312,7 @@ def run_user_backup_task(
                     from ..sync.series_inventory import needs_refresh
                     recheck = needs_refresh(db, novel_id, getattr(settings.sync, "archive_rescan_days", 7))
                 if archived and not recheck:
+                    unavailable_ids.discard(novel_id)
                     # 纯本地判定，不发请求、不间隔；来源照常登记（与以前重访时一致）
                     with db.transaction():
                         db.upsert_source(
@@ -380,21 +385,18 @@ def run_user_backup_task(
                     author=user_name,
                 )
                 # 以前逐本没有间隔，是仓库里唯一不遵守请求间隔的批量路径（P19）
-                if item_delay > 0 and _sleep_with_cancel(item_delay, stop_requested):
+                if not counters.get("failed_cooldown") and item_delay > 0 and _sleep_with_cancel(item_delay, stop_requested):
                     stopped = True
                     break
 
             if stopped or rate_limited or (scheduled_owner is not None and total_failed):
                 break
 
-            next_url = getattr(result, "next_url", None)
-            if history is None:
-                next_query = api.parse_qs(next_url)
-            else:
+            next_query = following_query
+            if history is not None:
                 if stop_requested is not None and stop_requested():
                     stopped = True
                     break
-                next_query = following_query
                 history.advance(page_offset, page_ids, following_offset)
                 if next_query and page_count >= max_pages:
                     truncated_by_page_cap = True
@@ -447,7 +449,7 @@ def run_user_backup_task(
             stats.update(incomplete=True, aborted_reason="rate_limited")
         if history is not None:
             enumerated = bool(completed and history.enumerated)
-            stats.update(pages_read=page_count, boundary_pages=0, resumed=history.resumed, unavailable_count=len(unavailable_ids),
+            stats.update(pages_read=page_count, resumed=history.resumed, unavailable_count=len(unavailable_ids),
                          history_enumerated=enumerated, history_verified=enumerated and history.verified,
                          history_complete=enumerated and history.verified and not unavailable_ids)
             if enumerated and not history.verified:
@@ -455,6 +457,9 @@ def run_user_backup_task(
             if unavailable_ids:
                 stats.update(incomplete=True)
                 stats.setdefault("aborted_reason", "history_content_unavailable")
+                if enumerated and history.verified:
+                    history.state["content_retry_at"] = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+                    db.update_watermark("user_backup_page", history.state, history.key)
         if not stats.get("stopped") and stop_requested is not None and stop_requested():
             stats["stopped"] = True
         if rebuild_catalog and not stats.get("stopped") and _catalog_inputs_changed(stats):

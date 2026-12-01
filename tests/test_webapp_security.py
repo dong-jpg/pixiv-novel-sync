@@ -558,7 +558,7 @@ def test_login_rate_limit_blocks_repeated_failures(tmp_path, monkeypatch):
 
 
 def test_safe_name_strips_path_traversal_segments():
-    from pixiv_novel_sync.webapp import safe_name
+    from pixiv_novel_sync.utils_naming import safe_name
 
     assert safe_name('../bad:novel<>name', 'novel') == 'bad_novel_name'
 
