@@ -356,3 +356,34 @@ def test_first_clean_with_legacy_v1_cipher_succeeds(
     finally:
         db.close()
     assert stored["api_key_encrypted"].startswith("v2$")
+
+
+def test_keyword_clean_sets_ten_minute_route_deadline(
+    tmp_path: Path,
+    http: dict[str, Any],
+) -> None:
+    """关键词清洗设置 10 分钟路由截止，避免上游异常时把同步槽位占满默认 30 分钟。"""
+    from datetime import datetime, timezone
+
+    db_path = tmp_path / "keyword-clean-deadline.db"
+    seed(db_path)
+    http["responses"].append(cleaned_stream())
+
+    before = datetime.now(timezone.utc)
+    service = AIWritingService(db_path)
+    try:
+        result = service.clean_keywords(["她的", "纯爱"], tags=["校园"])
+    finally:
+        service.close()
+    after = datetime.now(timezone.utc)
+
+    assert result == CLEANED
+    [job] = jobs(db_path)
+    deadline = datetime.strptime(job["route_deadline_at"], "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=timezone.utc
+    )
+    delta_min = (deadline - before).total_seconds()
+    delta_max = (deadline - after).total_seconds()
+    assert 595 <= delta_min <= 605
+    assert 590 <= delta_max <= 605
+

@@ -116,7 +116,8 @@ def transport(request, tmp_path, monkeypatch):
             job = observer.get_ai_job(row["job_id"])
             ordinal = job["network_request_count"]
             records = job["attempts"][-1]["usage"]["requests"]
-            assert len(records) == ordinal
+            total_records = sum(len(a["usage"]["requests"]) for a in job["attempts"])
+            assert total_records == ordinal
             assert records[-1]["missing_reason"] == "pending"
         finally:
             observer.close()
@@ -388,3 +389,124 @@ def test_monotonic_deadline_survives_wall_clock_rollback_on_read_timeout(transpo
     assert job["error_message"] == "route_budget_exhausted"
     assert job["attempts"][0]["error_category"] == "route_budget_exhausted"
     assert result.output_text == ("OWNED" if published else "")
+
+
+def _attach_pool_with_fallback(env, *, timeout_seconds: int = 30, max_retries: int = 2):
+    """把 transport 的 agent 绑定到两候选模型池：候选 1（主）→ 候选 2（备）。"""
+    env.db.update_ai_provider(
+        env.provider_id,
+        {"timeout_seconds": timeout_seconds, "max_retries": max_retries},
+    )
+    fallback_provider_id = env.db.create_ai_provider({
+        "name": "fallback", "provider_type": env.protocol, "enabled": True,
+        "base_url": "https://provider.example.test/v1", "api_key_encrypted": "synthetic-cipher",
+        "context_window": 100000, "timeout_seconds": timeout_seconds, "max_retries": max_retries,
+        "stream_enabled": env.stream,
+    })
+    m1 = env.db.create_ai_provider_model({
+        "provider_id": env.provider_id,
+        "model_key": "primary-model",
+        "manual_capabilities": ["streaming"],
+        "manual_context_window": 100000,
+    })
+    m2 = env.db.create_ai_provider_model({
+        "provider_id": fallback_provider_id,
+        "model_key": "fallback-model",
+        "manual_capabilities": ["streaming"],
+        "manual_context_window": 100000,
+    })
+    pool_id = env.db.create_ai_model_pool({
+        "name": "failover-pool",
+        "pool_kind": "primary",
+    })
+    version = env.db.replace_ai_model_pool_members(
+        pool_id,
+        [
+            {"provider_model_id": m1, "enabled": True},
+            {"provider_model_id": m2, "enabled": True},
+        ],
+        expected_version=1,
+    )
+    env.db.update_ai_model_pool(pool_id, {"enabled": True}, expected_version=version)
+    env.db.update_ai_agent(
+        env.agent_id,
+        {"binding_type": "pool", "model_pool_id": pool_id, "provider_id": None, "model": None},
+    )
+    return fallback_provider_id
+
+
+def test_stalled_ping_candidate_fails_over_to_healthy_fallback(transport):
+    """主候选只发心跳不给正文时，在单候选超时后迅速切换给健康备选并成功完成。"""
+    env = transport
+    if not env.stream:
+        pytest.skip("SSE keepalive ping stall applies to streaming")
+    _attach_pool_with_fallback(env, timeout_seconds=30, max_retries=2)
+
+    ping_bytes = (
+        b'data: {"type":"ping"}\n\n'
+        if env.protocol == "anthropic"
+        else b": PING\n\n"
+    )
+
+    def ping_chunk():
+        env.clock.advance(5)
+        return ping_bytes
+
+    env.responses = [
+        Response([ping_chunk for _ in range(30)]),
+        success(env.protocol, True, text="FROM_FALLBACK"),
+    ]
+    result = env.invoke(seconds=300)
+    assert result.job_status == "succeeded"
+    assert result.output_text == "FROM_FALLBACK"
+    assert len(env.calls) == 2
+    assert env.calls[0]["json"]["model"] == "primary-model"
+    assert env.calls[1]["json"]["model"] == "fallback-model"
+    assert env.clock.elapsed == pytest.approx(30)
+    job = assert_closed(env, result)
+    assert [a["status"] for a in job["attempts"]] == ["failed", "succeeded"]
+    assert job["attempts"][0]["error_category"] == "timeout"
+
+
+def test_multi_candidate_hands_off_after_slow_timeout_but_keeps_fast_retry(transport):
+    """池内仍有备选候选时：耗时已达 timeout 的 ReadTimeout 直接让位切换，不再同候选重试；
+    但快速失败（如 1s 返回 503）仍保留重试机会。"""
+    env = transport
+    _attach_pool_with_fallback(env, timeout_seconds=30, max_retries=2)
+
+    def slow_timeout():
+        env.clock.advance(30)
+        raise requests.ReadTimeout("slow read timeout")
+
+    env.responses = [
+        Response([slow_timeout]),
+        success(env.protocol, env.stream, text="FALLBACK_WIN"),
+    ]
+    result = env.invoke(seconds=300)
+    assert result.job_status == "succeeded"
+    assert result.output_text == "FALLBACK_WIN"
+    # 候选 1 首次已消耗 30s，第二次重试前由 request_guard 让位给候选 2
+    assert [c["json"]["model"] for c in env.calls] == ["primary-model", "fallback-model"]
+    job = assert_closed(env, result)
+    assert [a["status"] for a in job["attempts"]] == ["failed", "succeeded"]
+    assert job["attempts"][0]["error_category"] == "timeout"
+    assert job["network_request_count"] == 2
+
+    # 对比验证：快速 503（仅耗 1s < 30s）仍在主候选上正常重试并成功
+    env.calls.clear()
+    env.used_responses.clear()
+
+    def fast_503():
+        env.clock.advance(1)
+        return b'{"error":{"message":"transient"}}'
+
+    env.responses = [
+        Response([fast_503], status=503),
+        success(env.protocol, env.stream, text="PRIMARY_RECOVERED"),
+    ]
+    second = env.invoke(seconds=300)
+    assert second.job_status == "succeeded"
+    assert second.output_text == "PRIMARY_RECOVERED"
+    assert [c["json"]["model"] for c in env.calls] == ["primary-model", "primary-model"]
+    assert_closed(env, second)
+

@@ -3,12 +3,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..invocation import normalize_text_invocation
 from ..model_router import RouteResult
 from ..models import AIAgentConfig
 from ..prompts import build_keyword_clean_messages
+
+# 关键词清洗是偏好分析里的可选增强步骤：限时 10 分钟，超时后降级保留机械分词，
+# 避免异常上游把同步任务槽位占满默认 30 分钟。
+_KEYWORD_CLEAN_DEADLINE_SECONDS = 600
 
 
 def _validate_keyword_output(text: str) -> dict[str, list[str]]:
@@ -118,9 +123,13 @@ class AIKeywordCleanMixin:
             "messages": build_keyword_clean_messages(raw_keywords=raw_keywords, tags=tags),
             "temperature": 0.2, "top_p": 0.9, "max_tokens": 1500,
         }, agent=agent)
+        deadline_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=_KEYWORD_CLEAN_DEADLINE_SECONDS)
+        ).strftime("%Y-%m-%d %H:%M:%S")
         result, parsed = self._invoke_text(
             agent, invocation, retention_policy="keyword_compat", validator=_validate_keyword_output,
             input_data={"raw_keywords": raw_keywords, "tags": tags},
             stop_requested=is_cancelled,
+            deadline_at=deadline_at,
         )
         return parsed if result.job_status == "succeeded" else None

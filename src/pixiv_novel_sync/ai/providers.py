@@ -345,11 +345,54 @@ def _redact_secrets(text: str, *, api_key: str | None = None) -> str:
     return text
 
 
+class _StreamIdleWatchdog:
+    """监控流式响应的实质进展，防止保活心跳（如 `: PING`）无限重置 socket 读超时。"""
+
+    __slots__ = ("_timeout", "_provider_label", "_last_progress_at")
+
+    def __init__(self, timeout_seconds: float, *, provider_label: str) -> None:
+        self._timeout = max(0.0, float(timeout_seconds))
+        self._provider_label = provider_label
+        self._last_progress_at = time.monotonic()
+
+    def mark_progress(self) -> None:
+        self._last_progress_at = time.monotonic()
+
+    def check(self) -> None:
+        if self._timeout <= 0:
+            return
+        if time.monotonic() - self._last_progress_at >= self._timeout:
+            raise AIProviderError(
+                f"{self._provider_label} 流式响应超过 {self._timeout:g} 秒未收到有效内容",
+                category="timeout",
+                scope="model",
+            )
+
+
+def _openai_delta_has_progress(delta: Mapping[str, Any]) -> bool:
+    """正文或思考增量（reasoning_content / reasoning）均视为模型正在活跃输出。"""
+    for key in ("content", "reasoning_content", "reasoning"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return True
+    return False
+
+
+def _anthropic_delta_has_progress(delta: Mapping[str, Any]) -> bool:
+    """正文、Extended Thinking 思考块或结构化增量均视为活跃输出。"""
+    for key in ("text", "thinking", "signature", "partial_json"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return True
+    return False
+
+
 def _iter_sse_lines(
     response: requests.Response,
     *,
     is_cancelled: Callable[[], bool] | None = None,
     deadline: float | None = None,
+    on_idle_check: Callable[[], None] | None = None,
 ) -> Iterator[str]:
     """Yield text lines from a streaming response with correct UTF-8 decoding.
 
@@ -365,6 +408,8 @@ def _iter_sse_lines(
     for chunk in response.iter_content(chunk_size=None):
         _check_cancelled(is_cancelled, deadline)
         if not chunk:
+            if on_idle_check is not None:
+                on_idle_check()
             continue
         text = decoder.decode(chunk)
         # errors="replace" 会把坏网关/截断产生的非 UTF-8 字节静默换成 U+FFFD，
@@ -378,6 +423,11 @@ def _iter_sse_lines(
                 category="upstream_error",
                 scope="provider",
             )
+        if "\n" not in buffer:
+            # 网关若不断推送不含换行符的碎片，也要在 chunk 边界检查静默超时。
+            if on_idle_check is not None:
+                on_idle_check()
+            continue
         while True:
             idx = buffer.find("\n")
             if idx == -1:
@@ -633,6 +683,12 @@ class AIProvider:
         request_method = getattr(self.session, normalized_method.lower(), None)
         # DNS, proxy resolution and adapter/guard work consume the same budget.
         _check_cancelled(is_cancelled, route_deadline)
+        raw_timeout = kwargs.get("timeout")
+        non_stream_timeout = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and float(raw_timeout) > 0
+            else None
+        )
         for limit in (deadline, route_deadline):
             if limit is None:
                 continue
@@ -646,6 +702,12 @@ class AIProvider:
                 kwargs["timeout"] = min(float(configured_timeout), remaining)
             elif configured_timeout is None:
                 kwargs["timeout"] = remaining
+        request_started_at = time.monotonic()
+        non_stream_deadline = (
+            request_started_at + non_stream_timeout
+            if non_stream_timeout is not None
+            else None
+        )
         if callable(request_method):
             response = request_method(pinned_url, headers=headers, **kwargs)
         else:
@@ -694,10 +756,23 @@ class AIProvider:
             # 非流式回退也要限读：stream=True 下 .content 是一次性整读，
             # 无 Content-Length 的超大响应会先整个进内存再被上限拒绝
             # （与 _response_error_details 同一上限）。
+            # 同时对慢速滴水响应施加单次 timeout 墙钟保护，防止每几秒吐空格绕过读超时。
             body = bytearray()
+            chunks_seen = 0
             try:
                 for chunk in response.iter_content(chunk_size=64 * 1024):
                     _check_cancelled(is_cancelled, route_deadline)
+                    if (
+                        non_stream_deadline is not None
+                        and (chunks_seen > 0 or not chunk)
+                        and time.monotonic() >= non_stream_deadline
+                    ):
+                        raise AIProviderError(
+                            f"AI API 响应体读取超过 {non_stream_timeout:g} 秒超时",
+                            category="timeout",
+                            scope="model",
+                        )
+                    chunks_seen += 1
                     if not chunk:
                         continue
                     if isinstance(chunk, str):
@@ -993,6 +1068,10 @@ class OpenAICompatibleProvider(AIProvider):
             usage = RequestUsageObserver("openai_compatible", request_ordinal, on_usage)
             delegating_fallback = False
             try:
+                watchdog = _StreamIdleWatchdog(
+                    self.config.timeout_seconds,
+                    provider_label="OpenAI-compatible API",
+                )
                 with self._post(
                     url,
                     headers=headers,
@@ -1032,18 +1111,26 @@ class OpenAICompatibleProvider(AIProvider):
                         )
                     emitted_delta = False
                     finish_reason: Any = None
-                    for raw_line in _iter_sse_lines(response, is_cancelled=is_cancelled, deadline=deadline):
+                    for raw_line in _iter_sse_lines(
+                        response,
+                        is_cancelled=is_cancelled,
+                        deadline=deadline,
+                        on_idle_check=watchdog.check,
+                    ):
                         _check_cancelled(is_cancelled, deadline)
                         if not raw_line:
+                            watchdog.check()
                             continue
                         line = raw_line.strip()
                         if not line.startswith("data:"):
+                            watchdog.check()
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
                             usage.finish(terminal=True)
                             if not emitted_delta:
                                 _check_cancelled(is_cancelled, deadline)
+                                watchdog.check()
                                 yield _progress(
                                     "fallback",
                                     "流式请求没有返回正文，切换为非流式请求",
@@ -1054,7 +1141,7 @@ class OpenAICompatibleProvider(AIProvider):
                                     url,
                                     headers,
                                     payload,
-                                    max_retries_override=max(0, self.config.max_retries),
+                                    max_retries_override=0,
                                     request_guard=request_guard,
                                     is_cancelled=is_cancelled,
                                     on_usage=on_usage,
@@ -1071,6 +1158,7 @@ class OpenAICompatibleProvider(AIProvider):
                         try:
                             event = json.loads(data)
                         except json.JSONDecodeError:
+                            watchdog.check()
                             continue
                         if not isinstance(event, Mapping):
                             raise AIProviderError(
@@ -1081,14 +1169,17 @@ class OpenAICompatibleProvider(AIProvider):
                         usage.observe(event.get("usage"), final=True)
                         choices = event.get("choices") or []
                         if not choices:
+                            watchdog.check()
                             continue
                         choice = choices[0]
                         if not isinstance(choice, Mapping):
+                            watchdog.check()
                             continue
                         if choice.get("finish_reason") is not None:
                             finish_reason = choice.get("finish_reason")
                         delta = choice.get("delta") or {}
                         if not isinstance(delta, Mapping):
+                            watchdog.check()
                             continue
                         text = delta.get("content") or ""
                         # 与非流式分支一致：有的网关把 content 发成数组分段，
@@ -1096,13 +1187,19 @@ class OpenAICompatibleProvider(AIProvider):
                         if not isinstance(text, str):
                             text = ""
                         if text:
+                            watchdog.mark_progress()
                             emitted_delta = True
                             produced_output = True
                             _check_cancelled(is_cancelled, deadline)
                             yield AIStreamChunk(type="delta", text=text)
+                        elif _openai_delta_has_progress(delta):
+                            watchdog.mark_progress()
+                        else:
+                            watchdog.check()
                     usage.finish(terminal=False, missing_reason="interrupted")
                     if not emitted_delta:
                         _check_cancelled(is_cancelled, deadline)
+                        watchdog.check()
                         yield _progress(
                             "fallback",
                             "流式请求结束但没有返回正文，切换为非流式请求",
@@ -1113,7 +1210,7 @@ class OpenAICompatibleProvider(AIProvider):
                             url,
                             headers,
                             payload,
-                            max_retries_override=max(0, self.config.max_retries),
+                            max_retries_override=0,
                             request_guard=request_guard,
                             is_cancelled=is_cancelled,
                             on_usage=on_usage,
@@ -1361,6 +1458,10 @@ class AnthropicProvider(AIProvider):
             usage = RequestUsageObserver("anthropic", request_ordinal, on_usage)
             delegating_fallback = False
             try:
+                watchdog = _StreamIdleWatchdog(
+                    self.config.timeout_seconds,
+                    provider_label="Anthropic API",
+                )
                 with self._post(
                     url,
                     headers=headers,
@@ -1392,17 +1493,25 @@ class AnthropicProvider(AIProvider):
                                                      is_cancelled=is_cancelled, deadline=deadline)
                     emitted_delta = False
                     stop_reason: Any = None
-                    for raw_line in _iter_sse_lines(response, is_cancelled=is_cancelled, deadline=deadline):
+                    for raw_line in _iter_sse_lines(
+                        response,
+                        is_cancelled=is_cancelled,
+                        deadline=deadline,
+                        on_idle_check=watchdog.check,
+                    ):
                         _check_cancelled(is_cancelled, deadline)
                         if not raw_line:
+                            watchdog.check()
                             continue
                         line = raw_line.strip()
                         if not line.startswith("data:"):
+                            watchdog.check()
                             continue
                         data = line[5:].strip()
                         try:
                             event = json.loads(data)
                         except json.JSONDecodeError:
+                            watchdog.check()
                             continue
                         if not isinstance(event, Mapping):
                             raise AIProviderError(
@@ -1417,25 +1526,33 @@ class AnthropicProvider(AIProvider):
                                 usage.observe(message.get("usage"), final=False)
                             if isinstance(message, Mapping) and message.get("stop_reason") is not None:
                                 stop_reason = message.get("stop_reason")
+                            watchdog.check()
                         elif event_type == "content_block_delta":
                             delta = event.get("delta") or {}
                             text = (delta.get("text") or "") if isinstance(delta, Mapping) else ""
                             if not isinstance(text, str):
                                 text = ""
                             if text:
+                                watchdog.mark_progress()
                                 emitted_delta = True
                                 produced_output = True
                                 _check_cancelled(is_cancelled, deadline)
                                 yield AIStreamChunk(type="delta", text=text)
+                            elif isinstance(delta, Mapping) and _anthropic_delta_has_progress(delta):
+                                watchdog.mark_progress()
+                            else:
+                                watchdog.check()
                         elif event_type == "message_delta":
                             usage.observe(event.get("usage"), final=True)
                             delta = event.get("delta") or {}
                             if isinstance(delta, Mapping) and delta.get("stop_reason") is not None:
                                 stop_reason = delta.get("stop_reason")
+                            watchdog.check()
                         elif event_type == "message_stop":
                             usage.finish(terminal=True)
                             if not emitted_delta:
                                 _check_cancelled(is_cancelled, deadline)
+                                watchdog.check()
                                 yield _progress(
                                     "fallback",
                                     "Anthropic 流式请求没有返回正文，切换为非流式请求",
@@ -1446,7 +1563,7 @@ class AnthropicProvider(AIProvider):
                                     url,
                                     headers,
                                     payload,
-                                    max_retries_override=max(0, self.config.max_retries),
+                                    max_retries_override=0,
                                     request_guard=request_guard,
                                     is_cancelled=is_cancelled,
                                     on_usage=on_usage,
@@ -1467,9 +1584,12 @@ class AnthropicProvider(AIProvider):
                                 provider_label="Anthropic API",
                                 api_key=self.config.api_key,
                             )
+                        else:
+                            watchdog.check()
                     usage.finish(terminal=False, missing_reason="interrupted")
                     if not emitted_delta:
                         _check_cancelled(is_cancelled, deadline)
+                        watchdog.check()
                         yield _progress(
                             "fallback",
                             "Anthropic 流式请求结束但没有返回正文，切换为非流式请求",
@@ -1480,7 +1600,7 @@ class AnthropicProvider(AIProvider):
                             url,
                             headers,
                             payload,
-                            max_retries_override=max(0, self.config.max_retries),
+                            max_retries_override=0,
                             request_guard=request_guard,
                             is_cancelled=is_cancelled,
                             on_usage=on_usage,

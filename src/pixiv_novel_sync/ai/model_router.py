@@ -1308,7 +1308,7 @@ class ModelRouter:
                 ]
             self._validate_execution_snapshot(db, request, candidates, state)
 
-            for candidate in candidates:
+            for idx, candidate in enumerate(candidates):
                 if candidate.provider_id in blocked_providers:
                     yield self._emit_progress(
                         request,
@@ -1369,6 +1369,11 @@ class ModelRouter:
 
                 started_at = time.monotonic()
                 current_output_started = False
+                remaining_candidates = 1 + sum(
+                    1
+                    for later in candidates[idx + 1:]
+                    if later.provider_id not in blocked_providers
+                )
 
                 try:
                     try:
@@ -1400,11 +1405,48 @@ class ModelRouter:
                         )
                     self._validate_invocation_request(request)
                     attempt_index = current_attempt
+                    candidate_retry_cutoff: float | None = None
+                    if remaining_candidates > 1:
+                        timeout_budget = float(getattr(config, "timeout_seconds", 0) or 0)
+                        if timeout_budget > 0:
+                            candidate_retry_cutoff = timeout_budget
+                        if deadline is not None:
+                            remaining_route = deadline - started_at
+                            if remaining_route > 0:
+                                fair_share = remaining_route / remaining_candidates
+                                candidate_retry_cutoff = (
+                                    fair_share
+                                    if candidate_retry_cutoff is None
+                                    else min(candidate_retry_cutoff, fair_share)
+                                )
+                    attempt_request_count = 0
 
                     def request_guard(
-                        _attempt_index: int = attempt_index, _candidate: ModelCandidate = candidate,
+                        _attempt_index: int = attempt_index,
+                        _candidate: ModelCandidate = candidate,
+                        _started_at: float = started_at,
+                        _retry_cutoff: float | None = candidate_retry_cutoff,
                     ) -> int:
-                        return self._claim_network_request(request, _attempt_index, _candidate)
+                        nonlocal attempt_request_count
+                        if (
+                            _retry_cutoff is not None
+                            and attempt_request_count >= 1
+                            and not current_output_started
+                            and not self._request_cancelled(request)
+                        ):
+                            now = time.monotonic()
+                            if (
+                                (deadline is None or now < deadline)
+                                and (now - _started_at) >= _retry_cutoff
+                            ):
+                                raise AIProviderError(
+                                    f"候选模型在 {_retry_cutoff:g} 秒内未返回正文，切换下一个候选",
+                                    category="timeout",
+                                    scope="model",
+                                )
+                        ordinal = self._claim_network_request(request, _attempt_index, _candidate)
+                        attempt_request_count += 1
+                        return ordinal
 
                     def on_usage(
                         ordinal: int, usage: Mapping[str, Any], *, _attempt_index: int = attempt_index,

@@ -642,3 +642,307 @@ def test_anthropic_stream_ignores_non_string_delta_text(monkeypatch):
     assert deltas == ["正文"]
     assert all(isinstance(chunk.text, str) for chunk in chunks)
     assert chunks[-1].type == "done"
+
+
+@pytest.mark.parametrize("provider_type", ["openai_compatible", "anthropic"])
+def test_empty_stream_fallback_does_not_multiply_retries(monkeypatch, provider_type):
+    """空流回退到非流式时最多探测 1 次，不再叠加 max_retries 把超时放大成多倍。"""
+    calls: list[dict] = []
+
+    def fake_post(*_args, **kwargs):
+        calls.append(kwargs)
+        if kwargs["json"].get("stream"):
+            lines = (
+                ['data: {"choices":[{"delta":{}}]}', "data: [DONE]"]
+                if provider_type == "openai_compatible"
+                else ['data: {"type":"message_start","message":{}}', 'data: {"type":"message_stop"}']
+            )
+            return FakeResponse(200, lines=lines)
+        raise requests.ReadTimeout("fallback timed out")
+
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
+
+    config = make_config(provider_type, max_retries=2)
+    provider = AnthropicProvider(config) if provider_type == "anthropic" else OpenAICompatibleProvider(config)
+    try:
+        with pytest.raises(AIProviderError) as excinfo:
+            list(provider.stream_generate(
+                [{"role": "user", "content": "hello"}],
+                model="model-a",
+                temperature=0.7,
+                top_p=0.9,
+                max_tokens=100,
+            ))
+    finally:
+        provider.close()
+
+    assert excinfo.value.category == "network"
+    # 1 次流式 + 1 次非流式回退（共 2 次），不会因 max_retries=2 变成 1 + 3 = 4 次
+    assert len(calls) == 2
+    assert [call["json"]["stream"] for call in calls] == [True, False]
+
+
+class _TimedChunksResponse(FakeResponse):
+    """按预定义块序列流式返回，支持在每次 yield 前推进虚拟单调时钟。"""
+
+    def __init__(self, steps, *, status_code: int = 200) -> None:
+        super().__init__(status_code)
+        self._steps = list(steps)
+        self.reads = 0
+
+    def iter_content(self, chunk_size=None):
+        del chunk_size
+        for step in self._steps:
+            self.reads += 1
+            chunk = step() if callable(step) else step
+            yield chunk
+
+
+def test_openai_stream_ping_only_times_out_without_retry_or_fallback(monkeypatch):
+    """SSE 仅持续吐 `: PING` 心跳而不输出正文/思考时，须在 timeout_seconds 处超时中断。"""
+    from types import SimpleNamespace
+    from pixiv_novel_sync.ai import providers as providers_mod
+
+    now = {"t": 1000.0}
+
+    def advance(seconds: float, data: bytes):
+        def _chunk() -> bytes:
+            now["t"] += seconds
+            return data
+        return _chunk
+
+    monkeypatch.setattr(
+        providers_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)),
+    )
+    calls: list[dict] = []
+    response = _TimedChunksResponse([advance(5.0, b": PING\n\n") for _ in range(20)])
+
+    def fake_post(*_args, **kwargs):
+        calls.append(kwargs)
+        return response
+
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
+
+    config = dataclasses.replace(make_config("openai_compatible", max_retries=2), timeout_seconds=30)
+    provider = OpenAICompatibleProvider(config)
+    try:
+        with pytest.raises(AIProviderError) as excinfo:
+            list(provider.stream_generate(
+                [{"role": "user", "content": "hello"}],
+                model="model-a",
+                temperature=0.7,
+                top_p=0.9,
+                max_tokens=100,
+            ))
+    finally:
+        provider.close()
+
+    assert excinfo.value.category == "timeout"
+    assert excinfo.value.scope == "model"
+    assert len(calls) == 1
+    assert response.reads == 6  # 6 × 5s = 30s 即立刻终止，不会读完 20 个心跳
+    assert response.closed is True
+
+
+def test_openai_stream_slow_headers_then_empty_done_skips_fallback(monkeypatch):
+    """首包等待已经达到 timeout_seconds 后又收到空 `[DONE]`，应直接超时而非再发非流式回退。"""
+    from types import SimpleNamespace
+    from pixiv_novel_sync.ai import providers as providers_mod
+
+    now = {"t": 1500.0}
+    monkeypatch.setattr(
+        providers_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)),
+    )
+    calls: list[dict] = []
+
+    def fake_post(*_args, **kwargs):
+        calls.append(kwargs)
+        now["t"] += 30.0
+        return FakeResponse(200, lines=["data: [DONE]"])
+
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
+
+    config = dataclasses.replace(make_config("openai_compatible", max_retries=2), timeout_seconds=30)
+    provider = OpenAICompatibleProvider(config)
+    try:
+        with pytest.raises(AIProviderError) as excinfo:
+            list(provider.stream_generate(
+                [{"role": "user", "content": "hello"}],
+                model="model-a",
+                temperature=0.7,
+                top_p=0.9,
+                max_tokens=100,
+            ))
+    finally:
+        provider.close()
+
+    assert excinfo.value.category == "timeout"
+    assert excinfo.value.scope == "model"
+    assert len(calls) == 1
+
+
+def test_openai_stream_reasoning_delta_keeps_stream_alive(monkeypatch):
+    """深度思考模型持续产出 reasoning_content 时视为有实质进展，不应被静默超时误杀。"""
+    from types import SimpleNamespace
+    from pixiv_novel_sync.ai import providers as providers_mod
+
+    now = {"t": 1000.0}
+
+    def advance(seconds: float, data: bytes):
+        def _chunk() -> bytes:
+            now["t"] += seconds
+            return data
+        return _chunk
+
+    monkeypatch.setattr(
+        providers_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)),
+    )
+    response = _TimedChunksResponse([
+        advance(20.0, b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'),
+        advance(20.0, b'data: {"choices":[{"delta":{"reasoning_content":"step 2"}}]}\n\n'),
+        advance(20.0, b'data: {"choices":[{"delta":{"reasoning":"step 3"}}]}\n\n'),
+        advance(10.0, b'data: {"choices":[{"delta":{"content":"final answer"},"finish_reason":"stop"}]}\n\n'),
+        b"data: [DONE]\n\n",
+    ])
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", lambda *_a, **_kw: response)
+
+    config = dataclasses.replace(make_config("openai_compatible", max_retries=0), timeout_seconds=30)
+    provider = OpenAICompatibleProvider(config)
+    try:
+        chunks = list(provider.stream_generate(
+            [{"role": "user", "content": "hello"}],
+            model="model-a",
+            temperature=0.7,
+            top_p=0.9,
+            max_tokens=100,
+        ))
+    finally:
+        provider.close()
+
+    # 总耗时 70s > timeout_seconds(30s)，但每次间隔 <= 20s 且有思考增量，正常成功
+    assert now["t"] == pytest.approx(1070.0)
+    assert [c.text for c in chunks if c.type == "delta"] == ["final answer"]
+    assert chunks[-1].type == "done"
+
+
+def test_anthropic_stream_ping_times_out_and_thinking_keeps_alive(monkeypatch):
+    """Anthropic 连续 ping 超时断开；Extended Thinking 持续思考则保持存活。"""
+    from types import SimpleNamespace
+    from pixiv_novel_sync.ai import providers as providers_mod
+
+    now = {"t": 2000.0}
+
+    def advance(seconds: float, data: bytes):
+        def _chunk() -> bytes:
+            now["t"] += seconds
+            return data
+        return _chunk
+
+    monkeypatch.setattr(
+        providers_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)),
+    )
+
+    ping_calls: list[dict] = []
+    ping_resp = _TimedChunksResponse([
+        b'data: {"type":"message_start","message":{}}\n\n',
+        *[advance(10.0, b'data: {"type":"ping"}\n\n') for _ in range(10)],
+    ])
+
+    def fake_post_ping(*_args, **kwargs):
+        ping_calls.append(kwargs)
+        return ping_resp
+
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post_ping)
+    config = dataclasses.replace(make_config("anthropic", max_retries=2), timeout_seconds=30)
+    provider = AnthropicProvider(config)
+    try:
+        with pytest.raises(AIProviderError) as excinfo:
+            list(provider.stream_generate(
+                [{"role": "user", "content": "hello"}],
+                model="model-a",
+                temperature=0.7,
+                top_p=0.9,
+                max_tokens=100,
+            ))
+        assert excinfo.value.category == "timeout"
+        assert excinfo.value.scope == "model"
+        assert len(ping_calls) == 1
+        assert ping_resp.reads == 4  # message_start + 3 × 10s ping
+
+        now["t"] = 3000.0
+        thinking_resp = _TimedChunksResponse([
+            b'data: {"type":"message_start","message":{}}\n\n',
+            advance(20.0, b'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t1"}}\n\n'),
+            advance(20.0, b'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"t2"}}\n\n'),
+            advance(10.0, b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}\n\n'),
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+            b'data: {"type":"message_stop"}\n\n',
+        ])
+        monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", lambda *_a, **_kw: thinking_resp)
+        chunks = list(provider.stream_generate(
+            [{"role": "user", "content": "hello"}],
+            model="model-a",
+            temperature=0.7,
+            top_p=0.9,
+            max_tokens=100,
+        ))
+    finally:
+        provider.close()
+
+    assert [c.text for c in chunks if c.type == "delta"] == ["OK"]
+    assert chunks[-1].type == "done"
+
+
+def test_non_stream_slow_drip_body_times_out(monkeypatch):
+    """非流式响应体持续慢速滴水超过 timeout_seconds 时触发超时并关闭连接。"""
+    from types import SimpleNamespace
+    from pixiv_novel_sync.ai import providers as providers_mod
+
+    now = {"t": 4000.0}
+
+    def advance(seconds: float, data: bytes):
+        def _chunk() -> bytes:
+            now["t"] += seconds
+            return data
+        return _chunk
+
+    monkeypatch.setattr(
+        providers_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["t"], sleep=lambda s: now.__setitem__("t", now["t"] + s)),
+    )
+    resp = _TimedChunksResponse([
+        advance(15.0, b" "),
+        advance(15.0, b" "),
+        advance(15.0, b'{"choices":[{"message":{"content":"late"}}]}'),
+    ])
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", lambda *_a, **_kw: resp)
+
+    config = dataclasses.replace(make_config("openai_compatible", max_retries=0), timeout_seconds=30, stream_enabled=False)
+    provider = OpenAICompatibleProvider(config)
+    try:
+        with pytest.raises(AIProviderError) as excinfo:
+            list(provider.stream_generate(
+                [{"role": "user", "content": "hello"}],
+                model="model-a",
+                temperature=0.7,
+                top_p=0.9,
+                max_tokens=100,
+            ))
+    finally:
+        provider.close()
+
+    assert excinfo.value.category == "timeout"
+    assert excinfo.value.scope == "model"
+    assert resp.reads == 2
+    assert resp.closed is True
+
