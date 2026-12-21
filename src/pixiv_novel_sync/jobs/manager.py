@@ -64,6 +64,16 @@ class JobManager:
                 return None
             return next(reversed(self._jobs.values()))
 
+    def current_job(self) -> JobState | None:
+        with self._lock:
+            for job in self._jobs.values():
+                if job.status == JobStatus.RUNNING or (job.status == JobStatus.CANCEL_REQUESTED and job.started_at):
+                    return job
+            for job in self._jobs.values():
+                if job.status == JobStatus.QUEUED:
+                    return job
+            return self.latest_job()
+
     def add_log(self, job_id: str, level: str, message: str) -> bool:
         with self._lock:
             state = self._jobs.get(job_id)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from itertools import combinations
 
+import pytest
 import yaml
 
 from pixiv_novel_sync.settings import load_settings
@@ -129,11 +130,12 @@ def test_task_log_retention_is_configurable_and_defaults_to_two_weeks(tmp_path):
     assert saved["task_log_retention_days"] == 7
     assert saved["max_items_per_run"] == load_settings(str(configured)).sync.max_items_per_run
 
-    # 0 / 负数会让清理把整张表删空，必须夹到至少 1 天
-    floored = SettingsManager(str(configured)).save_sync_settings(
-        {"task_log_retention_days": 0}, section="system"
-    )
-    assert floored["task_log_retention_days"] >= 1
+    for invalid in (0, -1, False, 0.75, 'bad', None):
+        with pytest.raises(ValueError):
+            SettingsManager(str(configured)).save_sync_settings(
+                {"task_log_retention_days": invalid}, section="system"
+            )
+    assert load_settings(str(configured)).sync.task_log_retention_days == 7
 
 
 def test_scheduler_cleanup_reads_retention_from_settings(tmp_path):
@@ -226,6 +228,48 @@ def _csrf_headers(client):
     return {"X-CSRF-Token": client.get("/api/csrf-token").get_json()["csrf_token"]}
 
 
+def test_retired_settings_are_not_exposed(tmp_path):
+    legacy = {"initial_manual_only": False, "auto_sync_following_novels_users_limit": 5}
+    _app, client, _config_path = _dashboard_app(tmp_path, **legacy)
+    assert legacy.keys().isdisjoint(SETTINGS_SECTIONS["sync"])
+    for endpoint in ("/api/dashboard/settings", "/api/dashboard/status"):
+        response = client.get(endpoint)
+        assert response.status_code == 200
+        assert legacy.keys().isdisjoint(response.get_json())
+    html = client.get("/dashboard/settings/sync").get_data(as_text=True)
+    assert all(key not in html for key in legacy)
+
+
+@pytest.mark.parametrize("enabled,running", [(False, True), (True, False)])
+def test_auto_sync_status_distinguishes_config_and_scheduler(tmp_path, monkeypatch, enabled, running):
+    app, client, _config_path = _dashboard_app(tmp_path, auto_sync_enabled=enabled)
+    monkeypatch.setattr(app.config["auto_sync_scheduler"], "_running", running)
+    response = client.get("/api/dashboard/auto-sync/status")
+    assert response.status_code == 200
+    assert response.get_json()["enabled"] is enabled
+    assert response.get_json()["running"] is running
+
+
+def test_auto_sync_toggle_rejects_invalid_payload_without_writing(tmp_path):
+    _app, client, config_path = _dashboard_app(tmp_path, auto_sync_enabled=False)
+    original = config_path.read_bytes()
+    headers = _csrf_headers(client)
+    for payload in ({"enabled": "false"}, {"enabled": 1}, {}, [True]):
+        response = client.post("/api/dashboard/auto-sync/toggle", json=payload, headers=headers)
+        assert response.status_code == 400
+        assert config_path.read_bytes() == original
+
+
+@pytest.mark.parametrize('method, suffix', [('post', ''), ('put', '/sync'), ('post', '/cron-preview')])
+def test_settings_endpoints_reject_non_objects_without_writing(tmp_path, method, suffix):
+    _, client, config = _dashboard_app(tmp_path, max_items_per_run=20)
+    before = config.read_bytes()
+    for value in ([], [1], False, 'invalid'):
+        response = client.open('/api/dashboard/settings' + suffix, method=method, json=value, headers=_csrf_headers(client))
+        assert response.status_code == 400 and response.get_json()['ok'] is False
+        assert config.read_bytes() == before
+
+
 def test_section_endpoint_saves_only_its_section(tmp_path):
     """PUT /api/dashboard/settings/sync 不能动 system 区字段。"""
     _app, client, _config_path = _dashboard_app(
@@ -309,6 +353,21 @@ def test_manual_trigger_covers_every_scheduled_task_type(tmp_path):
     # 控制组：真正没登记的 task_type 仍必须被拒，否则上面的断言是空过
     res = client.post("/api/dashboard/sync/nope", headers=headers)
     assert (res.get_json() or {}).get("error") == "不支持的任务类型"
+
+
+def test_manual_sync_route_stays_in_lockstep_with_task_registry():
+    from pixiv_novel_sync.jobs.registry import SCHEDULER_TASK_CONFIGS, TASK_BY_KEY
+
+    scheduler_tasks = {
+        "bookmarks": "bookmark",
+        "following_list": "following_users",
+    }
+    for task in SCHEDULER_TASK_CONFIGS:
+        registered = scheduler_tasks.get(task["name"], task["name"])
+        definition = TASK_BY_KEY[registered]
+        assert definition.scheduler_name == task["name"]
+        assert definition.setting_prefix
+        assert task["setting_check"] == f"auto_sync_{definition.setting_prefix}_enabled"
 
 
 # ── 调度预算聚合 ──────────────────────────────────────────────────────

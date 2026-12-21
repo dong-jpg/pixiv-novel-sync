@@ -1,414 +1,338 @@
 from __future__ import annotations
 
+import json
 import logging
-import types
+from types import SimpleNamespace
 from typing import Any
 
 from ..models import UserRecord
 from ..rate_limiter import RateLimiter
+from ..storage_files import FileStorage
+from .archive_page import load_archive_page
+from .pages import field
+from .series_inventory import (
+    KNOWN_DELETED_SERIES_RECHECK_DAYS,
+    chapter_facts, defer_series_content, pending_series_retries,
+    recently_deleted_series, register_chapter_sources,
+)
+from .series_pages import SeriesPages, series_chapter_count
+from .utils import response_is_auth_failed, response_is_rate_limited
 
 logger = logging.getLogger(__name__)
+BODY_RECHECK_LIMIT = 10
+MAX_CONSECUTIVE_DETAIL_FAILURES = 5
 
 
-def sync_subscribed_series(service, progress_callback: Any = None, limit: int = 0) -> dict[str, int]:
-    """获取用户订阅的系列列表（从 watchlist 页面）"""
+def _increment(stats, key, amount=1):
+    stats[key] = stats.get(key, 0) + amount
+
+
+def _failure_reason(response):
+    if response_is_auth_failed(response):
+        return "auth_failed"
+    if response_is_rate_limited(response):
+        return "rate_limited"
+    return None
+
+
+def _series_list(service, progress, stats):
+    observed = service._read_watchlist(progress)
+    if observed is not None:
+        cleaned = service.db.cleanup_stale_pending({int(item["series_id"]) for item in observed}, "series")
+        if cleaned:
+            stats["cleaned"] = cleaned
+        return observed
+    if service.settings.pixiv.web_cookie:
+        stats["watchlist_unavailable"] = True
+    return [
+        {"series_id": str(row[0]), "cover_url": row[1] or ""}
+        for row in service.db.conn.execute(
+            "SELECT series_id,cover_url FROM series WHERE is_subscribed=1 ORDER BY last_seen_at DESC"
+        )
+    ]
+
+
+def _save_details(db, series_id, data, cover, *, fresh, expected):
+    detail = field(data, "novel_series_detail")
+    user = field(detail, "user")
+    author = int(field(user, "id", 0) or 0)
+    first = field(data, "novel_series_first_novel")
+    head = field(data, "novels") or []
+    if not first and not cover and isinstance(head, (list, tuple)) and head:
+        first = head[0]
+    if first:
+        cover = field(first, "url") or field(field(first, "image_urls"), "large") or cover
+    with db.transaction():
+        db.upsert_subscribed_series(
+            series_id=series_id, title=field(detail, "title") or "", description=field(detail, "caption") or "",
+            user_id=author, cover_url=cover, total_novels=expected,
+        )
+        if fresh:
+            db.upsert_series_status(series_id, "normal")
+        if author:
+            db.upsert_user(UserRecord(user_id=author, name=field(user, "name") or "unknown",
+                                      account=field(user, "account"), raw_json="{}"))
+
+
+class _ChapterSync:
+    def __init__(self, service, progress, stats):
+        self.service = service
+        self.progress = progress
+        self.stats = stats
+        self.options = service.settings.sync
+        self.deferred = pending_series_retries(service.db)
+        self.limiter = RateLimiter(default_delay=self.options.delay_seconds_between_chapters)
+        self.rechecks = {}
+        self.changed_series = set()
+
+    def _fetch(self, series_id, novel_id):
+        self.service._check_cancel(self.progress)
+        if self.progress:
+            self.progress("phase", {"phase": f"同步系列 {series_id} 的章节 {novel_id}"})
+        self.limiter.wait(stop_requested=lambda: self.service._check_cancel(self.progress))
+        counters = self.service._sync_novel(
+            SimpleNamespace(id=novel_id), None, self.options.download_assets,
+            self.options.write_markdown, self.options.write_raw_text,
+            source_type="subscribed_series", source_key=str(series_id),
+        )
+        if counters.get("novels"):
+            self.changed_series.add(series_id)
+        for key in ("novels", "novels_created", "metadata_updated", "texts_updated", "assets_downloaded",
+                    "failed_assets", "assets_repaired", "failed", "content_unavailable"):
+            if counters.get(key):
+                _increment(self.stats, key, counters[key])
+        if counters.get("failed"):
+            self.stats["incomplete"] = True
+            self.stats.setdefault("aborted_reason", "novel_sync_errors")
+        if counters.get("content_unavailable"):
+            defer_series_content(self.service.db, novel_id)
+            self.deferred.add(novel_id)
+        return counters
+
+    def _archived(self, archive, novel_id):
+        if archive is None:
+            return self.service._archive_complete_on_disk(novel_id, self.options.download_assets)
+        return self.service._page_item_complete(
+            archive[0].get(novel_id), archive[1].get(novel_id, ()), self.options.download_assets,
+            self.options.write_markdown, self.options.write_raw_text,
+        )
+
+    def sync(self, series_id, chapter_ids, complete, *, reuse=False):
+        db = self.service.db
+        facts = chapter_facts(db, series_id, chapter_ids)
+        archive = load_archive_page(db, facts) if facts and isinstance(self.service.storage, FileStorage) else None
+        if reuse:
+            for novel_id in chapter_ids:
+                self.service._check_cancel(self.progress)
+                row = facts.get(novel_id)
+                if (not row or row['series_id'] != series_id or novel_id in self.deferred
+                        or not self._archived(archive, novel_id)):
+                    return False
+        if complete and register_chapter_sources(db, series_id, facts):
+            self.stats["catalog_changed"] = True
+        days = getattr(self.options, "archive_rescan_days", 7)
+        for novel_id in chapter_ids:
+            self.service._check_cancel(self.progress)
+            row = facts.get(novel_id)
+            mismatch = complete and row is not None and row["series_id"] != series_id
+            if novel_id in self.deferred:
+                _increment(self.stats, "deferred_unavailable")
+                continue
+            archived = reuse or self._archived(archive if row is not None else None, novel_id)
+            if archived and not mismatch:
+                _increment(self.stats, "skipped")
+                if days > 0 and row is not None and (row["age_days"] is None or row["age_days"] >= days):
+                    self.rechecks[novel_id] = (row["age_days"] if row["age_days"] is not None else float("inf"), series_id)
+                continue
+            if mismatch and archived and row["deferred"]:
+                _increment(self.stats, "series_membership_pending")
+                continue
+            if self.service._novel_in_fetch_cooldown(novel_id):
+                _increment(self.stats, "failed_cooldown")
+                self.stats["incomplete"] = True
+                self.stats.setdefault("aborted_reason", "novel_fetch_cooldown")
+                continue
+            counters = self._fetch(series_id, novel_id)
+            if mismatch and not counters.get("failed") and not counters.get("content_unavailable"):
+                current = db.conn.execute("SELECT series_id FROM novels WHERE novel_id=?", (novel_id,)).fetchone()
+                if current and current[0] == series_id:
+                    _increment(self.stats, "series_membership_repairs")
+                    self.stats["catalog_changed"] = True
+                    db.conn.execute("DELETE FROM sync_watermarks WHERE sync_type='series_membership_retry' AND key=?",
+                                    (str(novel_id),))
+                else:
+                    _increment(self.stats, "series_membership_pending")
+                    db.update_watermark("series_membership_retry", {"series_id": series_id}, str(novel_id))
+        return True
+
+    def recheck(self):
+        from ..sync_engine import SyncAccountError
+
+        ordered = sorted(self.rechecks, key=lambda identity: (-self.rechecks[identity][0], identity))
+        for identity in ordered:
+            if self.stats.get("body_rechecks", 0) >= BODY_RECHECK_LIMIT:
+                break
+            if identity in self.deferred or self.service._novel_in_fetch_cooldown(identity):
+                continue
+            _increment(self.stats, "body_rechecks")
+            self.stats["skipped"] -= 1
+            try:
+                self._fetch(self.rechecks[identity][1], identity)
+            except (InterruptedError, SyncAccountError):
+                raise
+            except Exception as error:
+                _increment(self.stats, "failed")
+                logger.warning("旧章节复查失败: %s", error)
+
+
+def _read_chapters(service, pages, data, fresh, expected, request, progress, stats):
+    try:
+        identifiers = pages.collect(data, fresh, expected, request, lambda: service._check_cancel(progress))
+    except InterruptedError:
+        raise
+    except Exception as error:
+        pages.reason = _failure_reason(error) or "series_page_unavailable"
+        identifiers = []
+    if pages.reason:
+        _increment(stats, "truncated_series")
+        stats.update(incomplete=True, truncated=True)
+        stats.setdefault("aborted_reason", pages.reason)
+    elif not pages.complete:
+        _increment(stats, "series_pages_pending")
+        stats.update(incomplete=True, rotation_pending=True)
+    return identifiers
+
+
+def _run_series(service, series_list, progress, limit, force_recheck, stats):
     from ..sync_engine import SyncAccountError, _classify_series_response, _resolve_series_max_pages
 
-    stats = {"series_synced": 0, "novels": 0, "assets_downloaded": 0}
-    refresh_remaining = 10
+    db = service.db
+    series_safety_limit = _resolve_series_max_pages(service.settings) or 100
+    delay = service.settings.sync.delay_seconds_between_series
+    limiter = RateLimiter(default_delay=delay)
+    deferred = set() if force_recheck else recently_deleted_series(db, KNOWN_DELETED_SERIES_RECHECK_DAYS)
+    chapters = _ChapterSync(service, progress, stats)
+    reuse_days = getattr(service.settings.sync, 'series_inventory_reuse_days', 0)
+    failures = 0
+    queue = service._order_subscribed_series_for_rotation(series_list)
+    stats.update(series_total=len(queue), series_processed=0, skipped=0)
+    for item in queue:
+        service._check_cancel(progress)
+        series_id = int(item["series_id"])
+        if series_id in deferred:
+            _increment(stats, "deleted_deferred")
+            _increment(stats, "series_processed")
+            continue
+        if limit > 0 and stats["series_processed"] - stats.get("deleted_deferred", 0) >= limit:
+            stats.update(incomplete=True, rotation_pending=True)
+            break
+        _increment(stats, "series_processed")
+        if progress:
+            progress("phase", {"phase": f"同步系列 {stats['series_processed']}/{len(queue)}"})
+        pages = SeriesPages(db, series_id, series_safety_limit)
+        recent = pages.recent_inventory(reuse_days) if not force_recheck else None
+        db.update_watermark("subscribed_series_visit", {}, key=str(series_id))
+        before = db.rescue_series_signature(series_id)
 
-    logger.info("Fetching subscribed series list (limit=%d)", limit)
-    if progress_callback:
-        progress_callback("phase", {"phase": "获取订阅系列"})
+        def request(cursor=None):
+            service._check_cancel(progress)
+            interval = delay if cursor is None else service.settings.sync.delay_seconds_between_pages
+            limiter.wait(interval, stop_requested=lambda: service._check_cancel(progress))
+            params = {} if cursor is None else {"last_order": str(cursor)}
+            _increment(stats, 'series_page_requests')
+            return service.api.novel_series(series_id, **params)
 
-    series_list = []
-    # 配了 Cookie 却没能完整读到追更清单（Cookie 失效且刷新失败、非 200、翻页失败）。
-    # 这时会静默回落到数据库里的旧订阅、或只同步读到的那几页，新追更这一轮进不来，
-    # 必须体现在 stats 里，不能记成绿色的「成功」。
-    watchlist_unavailable = False
-
-    observed = service._read_watchlist(progress_callback)
-    if observed is not None:
-        series_list = observed
-    watchlist_unavailable = bool(service.settings.pixiv.web_cookie and observed is None)
-
-    # 方式1.5: 从 Web API 获取的 series_list 中，调用 App API 获取系列详情
-    repaired = service.db.repair_blank_series_titles()
-    if repaired:
-        stats["catalog_changed"] = True
-        logger.info("Repaired %d blank series titles before subscribed series sync", repaired)
-    if observed is None:
-        logger.info("Falling back to subscribed series from DB")
         try:
-            rows = service.db.conn.execute(
-                """
-                SELECT series_id, title, description, user_id, cover_url, total_novels
-                FROM series
-                WHERE is_subscribed = 1
-                ORDER BY last_seen_at DESC
-                """
-            ).fetchall()
-            for row in rows:
-                series_list.append({
-                    "series_id": str(row[0]),
-                    "cover_url": row[4] or "",
-                })
-            logger.info("Loaded %d subscribed series from DB fallback", len(series_list))
+            data, fresh = pages.first(request)
+            verdict = _failure_reason(data) or _classify_series_response(data)
+            if verdict == 'ok':
+                expected = series_chapter_count(field(data, 'novel_series_detail'), series_id)
         except InterruptedError:
             raise
-        except Exception as e:
-            logger.warning("Failed to load subscribed series from DB: %s", str(e))
+        except Exception as error:
+            verdict = _failure_reason(error) or "unknown"
+            logger.warning("系列详情请求失败: %s", error)
+        if verdict in ("rate_limited", "auth_failed"):
+            stats.update(incomplete=True, aborted_reason=verdict)
+            break
+        if verdict == "missing":
+            failures = 0
+            _increment(stats, "series_deleted")
+            db.upsert_series_status(series_id, "deleted")
+            if db.rescue_series_signature(series_id) != before:
+                stats["catalog_changed"] = True
+            continue
+        if verdict != "ok":
+            failures += 1
+            _increment(stats, "series_detail_errors")
+            _increment(stats, "failed")
+            if failures >= MAX_CONSECUTIVE_DETAIL_FAILURES:
+                stats.update(incomplete=True, aborted_reason="series_detail_unavailable")
+                break
+            continue
+        failures = 0
+        try:
+            _save_details(db, series_id, data, item.get("cover_url", ""), fresh=fresh, expected=expected)
+            if db.rescue_series_signature(series_id) != before:
+                stats["catalog_changed"] = True
+            if (pages.unchanged_head(data, expected, recent)
+                    and chapters.sync(series_id, recent[0], True, reuse=True)):
+                db.update_watermark('subscribed_series_visit', {'first_cursor': pages.first_cursor}, str(series_id))
+                _increment(stats, 'series_inventory_reused')
+                continue
+            chapter_ids = _read_chapters(service, pages, data, fresh, expected, request, progress, stats)
+            if pages.reason in ("auth_failed", "rate_limited"):
+                stats["aborted_reason"] = pages.reason
+                break
+            failures_before = stats.get("failed", 0)
+            chapters.sync(series_id, chapter_ids, pages.complete)
+            if pages.complete and failures_before == stats.get("failed", 0):
+                service._check_cancel(progress)
+                pages.publish()
+                _increment(stats, 'series_inventory_verified')
+                if reuse_days and pages.first_cursor:
+                    db.update_watermark('subscribed_series_visit', {'first_cursor': pages.first_cursor}, str(series_id))
+        except InterruptedError:
+            raise
+        except SyncAccountError as error:
+            stats.update(incomplete=True, aborted_reason=error.code)
+            break
+        except Exception as error:
+            _increment(stats, "failed")
+            logger.warning("系列处理失败: %s", error)
+    if stats.get("aborted_reason") not in ("auth_failed", "rate_limited", "series_detail_unavailable"):
+        try:
+            chapters.recheck()
+        except SyncAccountError as error:
+            stats.update(incomplete=True, aborted_reason=error.code)
+    stats["series_remaining"] = len(queue) - stats["series_processed"]
+    stats["series_synced"] = len(chapters.changed_series)
 
+
+def sync_subscribed_series(service, progress_callback: Any = None, limit: int = 0, *, force_recheck=False) -> dict[str, Any]:
+    stats = {"series_synced": 0, "novels": 0, "assets_downloaded": 0}
+    if progress_callback:
+        progress_callback("phase", {"phase": "获取订阅系列"})
+    series_list = _series_list(service, progress_callback, stats)
+    if service.db.repair_blank_series_titles():
+        stats["catalog_changed"] = True
     if series_list:
-        logger.info("Fetching details for %d series via App API", len(series_list))
-        series_delay = service.settings.sync.delay_seconds_between_series
-        from .series_pages import SeriesPages
-        series_safety_limit = _resolve_series_max_pages(service.settings) or 100
-        series_limiter = RateLimiter(default_delay=series_delay)
-        from .series_inventory import defer_series_content, pending_series_retries
-        deferred_content = pending_series_retries(service.db)
-        _first_logged = False
-        synced_series_count = 0  # 实际有新内容的系列数（跳过的不算）
-        # 使用 while 循环以支持顺延：当 limit > 0 时，全部跳过的系列不计入 limit
-        series_queue = service._order_subscribed_series_for_rotation(list(series_list))
-        queue_idx = 0
-        consecutive_fetch_failures = 0
-        max_consecutive_fetch_failures = 5
-        # 本轮"未跑完"的两类原因，最终必须体现在返回的 stats 里：
-        # aborted_reason —— 连续失败被迫中止（疑似风控/限流），剩余系列根本没跑；
-        # truncated_series —— 某些系列的章节分页被 max_pages_per_run 截断。
-        aborted_reason: str | None = None
-        truncated_series = 0
-        # Pixiv 明确回复「系列已删除/不存在」的数量。这类响应是确定性结论而不是
-        # 失败：生产实测 watchlist 里长期躺着 24 个已删系列，其中队尾有连续 5 个以上，
-        # 一旦计入 consecutive_fetch_failures 就会每轮都把整轮误判成 rate_limited
-        # 中止（processed 213/214），既冤枉了风控也让最后的真系列永远同步不到。
-        dead_series = 0
-        while queue_idx < len(series_queue):
-            if limit > 0 and synced_series_count >= limit:
-                break
-            # 系列循环开头显式探询取消：即使 chapter_delay/series_delay 为 0
-            # 导致后续无可打断的 sleep，也能在此处响应停止信号。
-            if progress_callback:
-                progress_callback("_cancel_check", {})
-            item = series_queue[queue_idx]
-            queue_idx += 1
-            series_idx = queue_idx
-            sid = item.get("series_id")
-            cover_from_web = item.get("cover_url", "")
-
-            if progress_callback:
-                progress_callback("phase", {"phase": f"同步系列 {series_idx} (已同步 {synced_series_count}{f'/{limit}' if limit > 0 else ''}) (ID: {sid})"})
-            service.db.update_watermark("subscribed_series_visit", {}, key=str(sid))
-            before_signature = service.db.rescue_series_signature(int(sid))
-            pages = SeriesPages(service.db, int(sid), series_safety_limit)
-
-            def request_series(cursor=None):
-                service._check_cancel(progress_callback)
-                delay = series_delay if cursor is None else service.settings.sync.delay_seconds_between_pages
-                series_limiter.wait(delay, stop_requested=lambda: service._check_cancel(progress_callback))
-                params = {} if cursor is None else {"last_order": str(cursor)}
-                return service.api.novel_series(int(sid), **params)
-
-            try:
-                series_data, fetched_head = pages.first(request_series)
-            except InterruptedError:
-                raise
-            except Exception as e:
-                consecutive_fetch_failures += 1
-                stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                logger.warning("Failed to fetch series %s: %s", sid, e)
-                if progress_callback:
-                    progress_callback("phase", {"phase": f"系列 {sid}: 获取失败，已连续失败 {consecutive_fetch_failures} 次"})
-                if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                    aborted_reason = "series_detail_unavailable"
-                    break
-                continue
-            try:
-                if series_data and not _first_logged:
-                    _first_logged = True
-                    logger.info("novel_series response keys: %s", list(series_data.keys()) if isinstance(series_data, dict) else "N/A")
-                    _detail = series_data.get("novel_series_detail") if isinstance(series_data, dict) else None
-                    if _detail and isinstance(_detail, dict):
-                        logger.info("novel_series_detail keys: %s", list(_detail.keys()))
-                if series_data:
-                    # novel_series 返回 dict，用 .get() 取值
-                    detail = series_data.get("novel_series_detail") if isinstance(series_data, dict) else None
-                    if not detail:
-                        detail = getattr(series_data, "novel_series_detail", None)
-                    if detail:
-                        consecutive_fetch_failures = 0
-                        # detail 可能是 dict 或对象
-                        if isinstance(detail, dict):
-                            title = detail.get("title", "")
-                            desc = detail.get("caption", "")
-                            user = detail.get("user")
-                            total = detail.get("content_count", 0)
-                        else:
-                            title = getattr(detail, "title", "")
-                            desc = getattr(detail, "caption", "")
-                            user = getattr(detail, "user", None)
-                            total = getattr(detail, "content_count", 0)
-
-                        # 封面图: 从 first_novel 或 novels[0] 获取
-                        cover = cover_from_web
-                        if isinstance(series_data, dict):
-                            first_novel = series_data.get("novel_series_first_novel")
-                            if first_novel and isinstance(first_novel, dict):
-                                cover = first_novel.get("url", "") or first_novel.get("image_urls", {}).get("large", "") or cover
-                            if not cover:
-                                novels_list = series_data.get("novels", [])
-                                if novels_list and isinstance(novels_list[0], dict):
-                                    cover = novels_list[0].get("url", "") or novels_list[0].get("image_urls", {}).get("large", "") or cover
-
-                        if isinstance(user, dict):
-                            user_id = int(user.get("id", 0))
-                            user_name = user.get("name", "unknown")
-                            user_account = user.get("account")
-                        elif user:
-                            user_id = int(user.id)
-                            user_name = getattr(user, "name", "unknown")
-                            user_account = getattr(user, "account", None)
-                        else:
-                            user_id = 0
-                            user_name = "unknown"
-                            user_account = None
-
-                        service.db.upsert_subscribed_series(
-                            series_id=int(sid), title=title, description=desc,
-                            user_id=user_id, cover_url=cover, total_novels=total or 0,
-                        )
-                        if user_id:
-                            service.db.upsert_user(UserRecord(
-                                user_id=user_id, name=user_name,
-                                account=user_account, raw_json="{}",
-                            ))
-                        logger.info("Synced series: %s (ID: %s, chapters: %s)", title, sid, total)
-                        if service.db.rescue_series_signature(int(sid)) != before_signature:
-                            stats["catalog_changed"] = True
-
-                        remote_total = int(total or 0)
-                        download_assets = service.settings.sync.download_assets
-                        from .series_inventory import needs_refresh
-                        rescan_days = getattr(service.settings.sync, "archive_rescan_days", 7)
-                        chapter_delay = service.settings.sync.delay_seconds_between_chapters
-                        write_markdown = service.settings.sync.write_markdown
-                        write_raw_text = service.settings.sync.write_raw_text
-                        if isinstance(series_data, dict):
-                            try:
-                                chapter_ids = pages.collect(
-                                    series_data, fetched_head, remote_total, request_series,
-                                    lambda: service._check_cancel(progress_callback),
-                                )
-                            except InterruptedError:
-                                raise
-                            except Exception:
-                                chapter_ids = []
-                                pages.reason = "series_page_unavailable"
-                            if not pages.complete:
-                                truncated_series += 1
-                            if pages.reason:
-                                stats.setdefault("aborted_reason", pages.reason)
-                                if pages.reason in ("auth_failed", "rate_limited"):
-                                    aborted_reason = pages.reason
-                                    break
-                            all_novel_items = [{"id": identity} for identity in chapter_ids]
-                            chapter_count = skipped_count = 0
-                            failures_before = stats.get("failed", 0)
-                            chapter_limiter = RateLimiter(default_delay=chapter_delay)
-
-                            for idx, novel_item in enumerate(all_novel_items):
-                                # 章节循环开头显式探询取消：即便 chapter_delay/skip_delay
-                                # 为 0（无可打断的 sleep），用户的停止请求也能在此生效。
-                                if progress_callback:
-                                    progress_callback("_cancel_check", {})
-                                if not isinstance(novel_item, dict):
-                                    continue
-                                novel_id = int(novel_item.get("id", 0))
-                                if not novel_id:
-                                    continue
-
-                                # 只有正文和必要资源都完整时才跳过；否则补同步。
-                                archived = service._archive_complete_on_disk(novel_id, download_assets)
-                                if archived and (refresh_remaining <= 0 or not needs_refresh(service.db, novel_id, rescan_days)):
-                                    skipped_count += 1
-                                    if progress_callback:
-                                        progress_callback("phase", {"phase": f"  [{idx+1}/{len(all_novel_items)}] 跳过已存在: {novel_id}"})
-                                    continue
-
-                                # 抓取失败冷却窗口：连败作品本轮跳过重试（不发请求、
-                                # 不烧 30s/章预算），窗口过后照常重试（瞬时风控隔日自愈）。
-                                if novel_id in deferred_content:
-                                    stats["deferred_unavailable"] = stats.get("deferred_unavailable", 0) + 1
-                                    continue
-                                if service._novel_in_fetch_cooldown(novel_id):
-                                    stats["failed_cooldown"] = stats.get("failed_cooldown", 0) + 1
-                                    stats.update(incomplete=True)
-                                    stats.setdefault("aborted_reason", "novel_fetch_cooldown")
-                                    continue
-
-                                if archived:
-                                    refresh_remaining -= 1
-                                    stats["body_rechecks"] = stats.get("body_rechecks", 0) + 1
-
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"  [{idx+1}/{len(all_novel_items)}] 同步章节: {novel_id}"})
-
-                                novel_obj = types.SimpleNamespace(id=novel_id)
-                                chapter_limiter.wait(stop_requested=lambda: service._check_cancel(progress_callback))
-                                counters = service._sync_novel(
-                                    novel_obj, None,  # 沿用已归档的 restrict，新作品落 public（S10）
-                                    download_assets, write_markdown, write_raw_text,
-                                    source_type="subscribed_series",
-                                    source_key=str(sid),
-                                )
-
-                                if counters.get("novels", 0) > 0:
-                                    chapter_count += 1
-                                    stats["novels"] += 1
-                                for metric in ("novels_created", "metadata_updated", "texts_updated", "assets_downloaded", "failed_assets"):
-                                    stats[metric] = stats.get(metric, 0) + counters.get(metric, 0)
-                                if counters.get("failed", 0):
-                                    stats["failed"] = stats.get("failed", 0) + counters.get("failed", 0)
-                                    stats["incomplete"] = True
-                                    stats.setdefault("aborted_reason", "novel_sync_errors")
-                                if counters.get("content_unavailable", 0):
-                                    defer_series_content(service.db, novel_id)
-                                    deferred_content.add(novel_id)
-                                    # 正文确实已不可获取（作品删除/私密）：与临时失败分开计数，
-                                    # 避免每轮同步都当成普通 failed 反复重试。
-                                    stats["content_unavailable"] = (
-                                        stats.get("content_unavailable", 0)
-                                        + counters.get("content_unavailable", 0)
-                                    )
-                            if pages.complete and failures_before == stats.get("failed", 0):
-                                service._check_cancel(progress_callback)
-                                pages.publish()
-                            stats["skipped"] = stats.get("skipped", 0) + skipped_count
-                            if chapter_count:
-                                logger.info("  Synced %d chapters, skipped %d for series %s", chapter_count, skipped_count, sid)
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": f"系列 {title or sid}: 同步 {chapter_count} 章, 跳过 {skipped_count} 章"})
-                            if chapter_count > 0:
-                                synced_series_count += 1
-                    else:
-                        # 先分辨「Pixiv 明确说这个系列没了」和「拿不到详情，原因不明」。
-                        # 复用状态检查那套 fail-safe 三态判定（同一份关键词/限流词表），
-                        # 不额外发请求：series_data 就是刚拿到的响应。
-                        verdict = _classify_series_response(series_data)
-                        if verdict == "auth_failed":
-                            # 认证失败同 unknown 一样拿不到详情，但它是确定性错误：
-                            # 剩余系列也都会失败，立即中止并记 auth_failed。
-                            logger.error("Series %s detail fetch failed: Pixiv 认证失败（token 已失效）", sid)
-                            if progress_callback:
-                                progress_callback("phase", {"phase": "Pixiv 认证失败（token 已失效），本轮追更同步中止"})
-                            aborted_reason = "auth_failed"
-                            break
-                        if verdict == "missing":
-                            dead_series += 1
-                            consecutive_fetch_failures = 0
-                            try:
-                                service.db.upsert_series_status(int(sid), "deleted")
-                                if service.db.rescue_series_signature(int(sid)) != before_signature:
-                                    stats["catalog_changed"] = True
-                            except InterruptedError:
-                                raise
-                            except Exception as exc:  # pragma: no cover - 状态写回失败不该中断同步
-                                logger.warning("标记系列 %s 已删除失败: %s", sid, exc)
-                            logger.info("Series %s is gone on Pixiv; marked deleted (not a fetch failure)", sid)
-                            if progress_callback:
-                                progress_callback("phase", {"phase": f"系列 {sid}: Pixiv 已删除，标记后跳过"})
-                        else:
-                            consecutive_fetch_failures += 1
-                            stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                            logger.warning("No detail found for series %s, keys: %s", sid, list(series_data.keys()) if isinstance(series_data, dict) else "N/A")
-                            if progress_callback:
-                                progress_callback("phase", {"phase": f"系列 {sid}: 获取详情失败，已连续失败 {consecutive_fetch_failures} 次"})
-                            if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                                logger.warning(
-                                    "Stopping subscribed series sync after %d consecutive series detail failures: %s",
-                                    consecutive_fetch_failures,
-                                    verdict,
-                                )
-                                if progress_callback:
-                                    progress_callback("phase", {"phase": "连续获取系列详情失败，已暂停追更系列同步"})
-                                aborted_reason = "rate_limited" if verdict == "rate_limited" else "series_detail_unavailable"
-                                break
-                else:
-                    consecutive_fetch_failures += 1
-                    stats["series_detail_errors"] = stats.get("series_detail_errors", 0) + 1
-                    logger.warning("Empty response for series %s", sid)
-                    if progress_callback:
-                        progress_callback("phase", {"phase": f"系列 {sid}: 获取详情为空，已连续失败 {consecutive_fetch_failures} 次"})
-                    if consecutive_fetch_failures >= max_consecutive_fetch_failures:
-                        logger.warning(
-                            "Stopping subscribed series sync after %d consecutive empty series responses",
-                            consecutive_fetch_failures,
-                        )
-                        if progress_callback:
-                            progress_callback("phase", {"phase": "连续获取系列详情为空，已暂停追更系列同步"})
-                        aborted_reason = "series_detail_unavailable"
-                        break
-            except InterruptedError:
-                # 用户取消必须原样上抛。章节同步里的其它异常不能计入系列熔断。
-                raise
-            except SyncAccountError as exc:
-                logger.warning("Series %s chapters aborted: %s", sid, exc.message)
-                if progress_callback:
-                    progress_callback("phase", {"phase": f"{exc.message}，本轮追更同步中止"})
-                aborted_reason = exc.code
-                break
-            except Exception as e:
-                stats["failed"] = stats.get("failed", 0) + 1
-                logger.warning("Series %s processing failed: %s", sid, e)
-                continue
-
-        stats["series_synced"] = synced_series_count
-        # 让调用方能判断"这轮到底跑完没有"：只看 series_synced 是看不出来的
-        # （中止时它同样是 0）。
-        stats["series_total"] = len(series_queue)
-        stats["series_processed"] = queue_idx
-        stats["series_remaining"] = max(len(series_queue) - queue_idx, 0)
-        age = service.db.conn.execute("""SELECT CAST(max(julianday('now') - julianday(
-            coalesce(a.checked_at,t.fetched_at))) AS INTEGER) FROM novels n
-            JOIN series s ON n.series_id=s.series_id JOIN novel_texts t USING(novel_id)
-            LEFT JOIN archive_refreshes a USING(novel_id)
-            WHERE s.is_subscribed=1 AND s.status='normal' AND t.has_content=1""").fetchone()[0]
+        _run_series(service, series_list, progress_callback, limit, force_recheck, stats)
+        age = service.db.conn.execute(
+            """SELECT CAST(max(julianday('now')-julianday(coalesce(a.checked_at,t.fetched_at))) AS INTEGER)
+               FROM json_each(?) watched JOIN series_inventory inventory ON inventory.series_id=watched.value
+               JOIN json_each(inventory.novel_ids_json) entry
+               JOIN series s ON s.series_id=inventory.series_id
+               JOIN novels n ON n.novel_id=entry.value AND n.series_id=s.series_id
+               JOIN novel_texts t ON t.novel_id=n.novel_id
+               LEFT JOIN archive_refreshes a ON a.novel_id=n.novel_id
+               WHERE s.is_subscribed=1 AND s.status='normal' AND t.has_content=1""",
+            (json.dumps([int(item["series_id"]) for item in series_list]),),
+        ).fetchone()[0]
         if age is not None:
             stats["oldest_body_check_days"] = max(0, age)
-        if stats.get("series_detail_errors"):
-            stats["failed"] = stats.get("failed", 0) + stats["series_detail_errors"]
-        # 已删系列是正常结论而非异常，单独计数：它既不该让本轮变成 incomplete，
-        # 也需要在任务日志里看得见（否则 series_total 和实际同步量的差额无从解释）。
-        if dead_series:
-            stats["series_deleted"] = dead_series
-            logger.info("Marked %d subscribed series as deleted on Pixiv", dead_series)
-        if truncated_series:
-            stats["truncated"] = True
-            stats["truncated_series"] = truncated_series
-            stats["incomplete"] = True
-        if watchlist_unavailable:
-            stats["watchlist_unavailable"] = True
-            # 熔断（rate_limited）更严重，保留它作为主原因
-            aborted_reason = aborted_reason or "watchlist_unavailable"
-        if aborted_reason:
-            stats["aborted_reason"] = aborted_reason
-            stats["incomplete"] = True
-            logger.warning(
-                "Subscribed series sync aborted (%s): processed %d/%d series, synced %d series, %d novels",
-                aborted_reason,
-                queue_idx,
-                len(series_queue),
-                synced_series_count,
-                stats["novels"],
-            )
-        else:
-            logger.info("Subscribed series sync completed: %d series, %d novels", synced_series_count, stats["novels"])
-        return stats
-
-    if watchlist_unavailable:
-        stats["watchlist_unavailable"] = True
-        stats["aborted_reason"] = "watchlist_unavailable"
+    if stats.get("watchlist_unavailable"):
         stats["incomplete"] = True
-    logger.info("Subscribed series sync completed: %d series", stats["series_synced"])
+        stats.setdefault("aborted_reason", "watchlist_unavailable")
+    logger.info("订阅系列同步结束: %s", stats)
     return stats

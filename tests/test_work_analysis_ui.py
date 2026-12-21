@@ -29,7 +29,7 @@ def test_preferences_default_and_work_view_mount_different_existing_page_setups(
     assert "window.useRecommendations()" not in work
     assert "recommendations/search-plan" not in work
     assert work.count("window.initVueApp(") == 1
-    assert '<script nonce="fixture-nonce" src="/static/js/work_analysis.js"></script>' in work
+    assert re.search(r'<script nonce="fixture-nonce" src="/static/js/work_analysis\.js\?v=[a-f0-9]{12}"></script>', work)
     assert work.index("/static/js/ai_picker.js") < work.index("/static/js/work_analysis.js")
     assert work.index("/static/js/work_analysis.js") < work.index("WorkAnalysis.createController")
 

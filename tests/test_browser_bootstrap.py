@@ -46,6 +46,30 @@ def test_vue_is_pinned_packaged_and_served_without_authentication(tmp_path, monk
         response.close()
 
 
+def test_local_js_revisions_match_assets_and_only_current_versions_are_immutable(tmp_path):
+    from pixiv_novel_sync.webapp import create_app
+
+    app = create_app(config_path=str(tmp_path / 'missing.yaml'), env_path=str(tmp_path / 'empty.env'), start_scheduler=False)
+    client = app.test_client()
+    package = ASSET.parents[2]
+    referenced = set()
+    for template in (package / 'templates').glob('*.html'):
+        for url in re.findall(r'src="(/static/js/[^" ]+)"', template.read_text(encoding='utf-8')):
+            path = urlsplit(url).path
+            asset = package / path.lstrip('/')
+            digest = hashlib.sha256(asset.read_bytes().replace(b'\r\n', b'\n')).hexdigest()[:12]
+            assert url == f'{path}?v={digest}', template.name
+            if asset in referenced:
+                continue
+            referenced.add(asset)
+            with client.get(url) as current:
+                assert current.cache_control.immutable and current.get_data() == asset.read_bytes()
+            for stale in (path, path + '?v=old'):
+                with client.get(stale) as response:
+                    assert response.cache_control.no_store and not response.cache_control.immutable
+    assert referenced == set((package / 'static/js').glob('*.js'))
+
+
 @pytest.fixture(scope="module", params=("chromium", "firefox"))
 def bootstrap_browser(request):
     playwright = pytest.importorskip("playwright.sync_api")

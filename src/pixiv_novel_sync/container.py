@@ -37,6 +37,10 @@ def prepare_runtime(root: Path) -> tuple[Path, Path]:
 
 
 def main() -> None:
+    if any(argument.partition('=')[0] in {'--config', '--env-file'} for argument in sys.argv[1:]):
+        print('容器配置路径固定，请挂载 config/config.yaml 和 config/.env，不要传入 --config 或 --env-file。',
+              file=sys.stderr)
+        raise SystemExit(2)
     try:
         config_path, env_path = prepare_runtime(Path.cwd())
     except yaml.YAMLError:

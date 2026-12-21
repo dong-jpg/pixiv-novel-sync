@@ -2,12 +2,50 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import zipfile
+
+
+SOURCE = Path(__file__).resolve().parents[1] / 'src'
+
+
+def wheel_path(value: str) -> Path:
+    path = Path(value)
+    if path.is_file():
+        return path
+    matches = [Path(name) for name in glob.glob(value) if Path(name).is_file()]
+    if len(matches) != 1:
+        raise argparse.ArgumentTypeError(f'Expected one wheel, found {len(matches)}. Specify the exact .whl path.')
+    return matches[0]
+
+
+def verify_contents(archive: zipfile.ZipFile, source: Path = SOURCE) -> int:
+    package = source / 'pixiv_novel_sync'
+    expected = {
+        path.relative_to(source).as_posix(): path
+        for pattern in ('**/*.py', 'templates/*.html', 'static/css/*.css', 'static/js/*.js',
+                        'static/vendor/*.js', 'static/vendor/*.txt')
+        for path in package.glob(pattern) if path.is_file()
+    }
+    if 'pixiv_novel_sync/__init__.py' not in expected:
+        raise ValueError('Source package unavailable for wheel verification')
+    names = archive.namelist()
+    if len(names) != len(set(names)):
+        raise ValueError('Duplicate wheel entries')
+    actual = {name for name in names if not name.partition('/')[0].endswith('.dist-info')}
+    extra = actual - expected.keys()
+    missing = expected.keys() - actual
+    if extra or missing:
+        raise ValueError(f'Wheel file list differs: extra={len(extra)}, missing={len(missing)}')
+    for name, path in expected.items():
+        if archive.read(name) != path.read_bytes():
+            raise ValueError(f'Wheel contents differ from source: {name}')
+    return len(expected)
 
 
 SMOKE = r'''
@@ -61,7 +99,7 @@ print(f"{checks} installed route/resource checks passed ({sys.argv[2]})")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("wheel", type=Path)
+    parser.add_argument("wheel", type=wheel_path)
     parser.add_argument("--writing", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pixiv-wheel-") as directory:
@@ -70,7 +108,13 @@ def main() -> int:
             for name in names:
                 if Path(name).is_absolute() or ".." in Path(name).parts:
                     raise ValueError("Unexpected wheel path")
-            assert not any("pixiv_novel_sync/remote/" in name or "pixiv-remote" in name for name in names)
+            if any('pixiv_novel_sync/remote/' in name or 'pixiv-remote' in name for name in names):
+                parser.exit(1, 'Retired remote components found in wheel\n')
+            try:
+                count = verify_contents(archive)
+            except ValueError as error:
+                parser.exit(1, f'{error}\n')
+            print(f'{count} packaged files match the working tree', flush=True)
             archive.extractall(directory)
         environment = {
             name: value for name, value in os.environ.items()

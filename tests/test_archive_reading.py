@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
@@ -13,6 +14,7 @@ from pixiv_novel_sync.models import AssetRecord
 from pixiv_novel_sync.pixiv_fetch import fetch_novel
 from pixiv_novel_sync.storage_db import Database
 from pixiv_novel_sync.sync.series_inventory import remember_order
+from pixiv_novel_sync.sync.utils import asset_filename
 from pixiv_novel_sync.sync_engine import BookmarkNovelSyncService
 from test_pixiv_fetch import Api
 from test_rescue_api import _seed_rescue_data, _rotate_token
@@ -101,6 +103,69 @@ def test_migrated_non_subscribed_series_remains_unsubscribed_and_readable(reader
     response = reader.client.get("/api/rescue/v1/series/88/chapters?archive=1", headers=reader.headers)
     assert response.status_code == 200
     assert [item["novel_id"] for item in response.get_json()["data"]["items"]] == [11]
+
+
+@pytest.mark.parametrize("has_series", [False, True])
+def test_series_detail_reads_slim_chapters_once_and_breaks_date_ties(reader, has_series):
+    series_id = 20 if has_series else 88
+    connection = reader.db.conn
+    connection.execute(
+        "UPDATE novels SET series_id=?,create_date='2020-01-01',cover_url=NULL WHERE novel_id IN (11,21)",
+        (series_id,),
+    )
+    connection.execute("UPDATE novels SET cover_url='second-cover' WHERE novel_id=21")
+    if has_series:
+        connection.execute("UPDATE series SET title='',cover_url=NULL,total_novels=5 WHERE series_id=20")
+    statements = []
+    connection.set_trace_callback(statements.append)
+    try:
+        result = reader.db.get_series_detail(series_id)
+    finally:
+        connection.set_trace_callback(None)
+    chapter_queries = [statement for statement in statements if 'from novels' in statement.lower()]
+    assert len(chapter_queries) == 1
+    assert [statement for statement in statements if 'reading_progress' in statement.lower()] == chapter_queries
+    assert 'raw_json' not in chapter_queries[0] and 'n.*' not in chapter_queries[0]
+    assert [chapter["novel_id"] for chapter in result["novels"]] == [11, 21]
+    assert all("raw_json" not in chapter and "author_name" in chapter for chapter in result["novels"])
+    assert result["title"] == result["novels"][0]["title"]
+    assert result["cover_url"] == "second-cover"
+    assert result["expected_count"] == (5 if has_series else None)
+    assert result["total_novels"] == 2
+    assert result["total_text_length"] == sum(chapter["text_length"] for chapter in result["novels"])
+
+
+def test_dashboard_series_progress_matches_reader_including_reset_and_unread(reader):
+    reader.db.conn.execute('UPDATE novels SET series_id=20 WHERE novel_id IN (10,11)')
+    reader.db.upsert_reading_progress(11, 64, 'reading')
+    reader.db.upsert_reading_progress(21, 90, 'reading')
+    reader.db.compare_and_set_reading_progress(21, 0, 'unread', 1, str(uuid4()), reset=True)
+    response = reader.client.get('/api/dashboard/series/20')
+    assert response.status_code == 200
+    assert response.cache_control.private and response.cache_control.no_store
+    chapters = {chapter['novel_id']: chapter for chapter in response.get_json()['novels']}
+    for novel_id in (10, 11, 21):
+        snapshot = reader.db.progress_snapshot(novel_id)
+        chapter = chapters[novel_id]
+        assert chapter['reading_progress'] == snapshot['progress']
+        assert chapter['reading_status'] == snapshot['status']
+        assert chapter['reading_version'] == snapshot['version']
+        assert chapter['reading_is_reset'] is snapshot['is_reset']
+        assert chapter['last_read_at'] == snapshot['last_read_at']
+        assert 'raw_json' not in chapter
+
+
+def test_dashboard_reading_skips_duplicate_markdown_before_sqlite_decoding(reader):
+    connection = reader.db.conn
+    connection.execute("UPDATE novel_texts SET text_markdown='完整归档副本' WHERE novel_id=11")
+    assert reader.db.get_novel_detail(11)["text_markdown"] == "完整归档副本"
+    connection.execute("UPDATE novel_texts SET text_markdown=CAST(x'FF' AS TEXT) WHERE novel_id=11")
+    connection.execute("UPDATE novels SET raw_json=CAST(x'FF' AS TEXT),caption='保留简介' WHERE novel_id=11")
+    connection.commit()
+    payload = reader.client.get('/api/dashboard/novels/11').get_json()
+    assert payload["text_raw"] == "正常正文"
+    assert payload["text_markdown"] is None
+    assert payload['caption'] == '保留简介' and 'raw_json' not in payload
 
 
 def test_rescue_directory_and_neighbors_follow_remote_order(reader):
@@ -192,6 +257,38 @@ def test_failed_asset_download_does_not_claim_complete_archive(tmp_path, monkeyp
         db.close()
 
 
+@pytest.mark.parametrize("replacement", ["https://i.pximg.net/new-illustration.png", IMAGE_URL, None])
+def test_failed_local_repair_checks_for_a_new_image_url_once(tmp_path, monkeypatch, replacement):
+    settings, api = _env(tmp_path, monkeypatch)
+    storage = _OfflineStorage(settings)
+    details = {"text": "[uploadedimage:3]", "images": {"3": IMAGE_URL}}
+    api.webview_novel = lambda identity: details
+    with Database(settings.storage.db_path) as db:
+        service = BookmarkNovelSyncService(api, db, storage, settings)
+        novel = SimpleNamespace(id=42)
+        service._sync_novel(novel, "public", True, True, True, "bookmark_public")
+        safe_image_path(settings, mapped_assets(db, 42)[0]).unlink()
+        details["images"] = {"3": replacement} if replacement else {}
+        downloads = []
+        download = storage.download_asset
+
+        def repair(url, *args, **kwargs):
+            downloads.append(url)
+            return None if url == IMAGE_URL else download(url, *args, **kwargs)
+
+        storage.download_asset = repair
+        result = service._sync_novel(novel, None, True, True, True, "user_backup")
+        assert api.detail_calls == [42, 42]
+        assert downloads.count(IMAGE_URL) == 1
+        if replacement and replacement != IMAGE_URL:
+            assert downloads == [IMAGE_URL, replacement]
+            assert not result["failed"] and result["assets_repaired"] == result["assets_downloaded"] == 1
+            assert service._archive_complete_on_disk(42, True)
+        else:
+            assert result["failed_assets"] == result["failed"] == 1
+            assert not service._archive_complete_on_disk(42, True)
+
+
 def test_safe_image_path_rejects_escape_and_recovers_relative_archive_location(tmp_path):
     root = tmp_path / "public"
     target = root / "authors" / "one" / "assets" / "inline_image" / "illustration.png"
@@ -204,6 +301,21 @@ def test_safe_image_path_rejects_escape_and_recovers_relative_archive_location(t
     outside = tmp_path / "secret.png"
     outside.write_bytes(PNG)
     assert safe_image_path(settings, {"asset_id": 1, "local_path": str(outside)}) is None
+
+
+@pytest.mark.parametrize('previous_root', ['old-root/', 'C:\\old-root\\'])
+def test_relocated_hashed_inline_image_never_uses_an_older_same_name(tmp_path, previous_root):
+    root = tmp_path / 'public'
+    folder = root / 'authors/one/assets/inline_image'
+    folder.mkdir(parents=True)
+    (folder / 'illustration.png').write_bytes(b'old')
+    settings = SimpleNamespace(storage=SimpleNamespace(public_dir=root))
+    target = folder / asset_filename(IMAGE_URL)
+    asset = {'asset_id': 1, 'local_path': previous_root + target.name,
+             'archive_dir': 'authors/one', 'remote_url': IMAGE_URL, 'restrict_value': 'public'}
+    assert safe_image_path(settings, asset) is None
+    target.write_bytes(PNG)
+    assert safe_image_path(settings, asset) == target
 
 
 def test_epub_embeds_exact_image_bytes_and_respects_image_budget(tmp_path):

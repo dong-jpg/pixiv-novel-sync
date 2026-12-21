@@ -228,9 +228,6 @@ def register_preference_routes(app: Flask, settings: Settings | Callable[[], Set
         payload = json_payload()
         instance = db()
         try:
-            item = instance.get_recommendation_item(item_id)
-            if not item:
-                return jsonify({"ok": False, "error": "推荐项不存在"}), 404
             feedback_type = str(payload.get("feedback_type") or "").strip()
             if not feedback_type:
                 return jsonify({"ok": False, "error": "缺少 feedback_type"}), 400
@@ -239,15 +236,19 @@ def register_preference_routes(app: Flask, settings: Settings | Callable[[], Set
                     "ok": False,
                     "error": "feedback_type 无效，允许值: " + ", ".join(sorted(ALLOWED_FEEDBACK_TYPES)),
                 }), 400
-            instance.create_recommendation_feedback({
-                "item_type": item["item_type"],
-                "novel_id": item.get("novel_id"),
-                "series_id": item.get("series_id"),
-                "author_id": item.get("author_id"),
-                "feedback_type": feedback_type,
-                "note": payload.get("note"),
-            })
-            instance.update_recommendation_item_status(item_id, feedback_type)
+            with instance.transaction():
+                item = instance.get_recommendation_item(item_id)
+                if not item:
+                    return jsonify({"ok": False, "error": "推荐项不存在"}), 404
+                instance.create_recommendation_feedback({
+                    "item_type": item["item_type"],
+                    "novel_id": item.get("novel_id"),
+                    "series_id": item.get("series_id"),
+                    "author_id": item.get("author_id"),
+                    "feedback_type": feedback_type,
+                    "note": payload.get("note"),
+                })
+                instance.update_recommendation_item_status(item_id, feedback_type)
             return ok()
         except Exception as exc:
             return fail(exc)

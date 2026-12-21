@@ -64,6 +64,8 @@ Vue 3.4.38 与 Tailwind 从同站点安装包读取，内容版本与 SRI 固定
 
 - 引用仓库里预生成的 Tailwind 样式 `/static/css/tailwind.css?v=<内容哈希>`（放在 `<head>` 最后；改模板类名后运行 `python scripts/build_tailwind_css.py` 重生成）。
 - 在 `<head>` 预加载随包提供的 Vue 3.4.38，正文末尾执行。预加载和执行使用同一个内容版本 URL 与 SRI 校验值，首屏不等待第三方 CDN。
+- `static/js/` 的页面脚本使用 `?v=` 加归一化 LF 后的 SHA-256 前 12 位；Flask 仅给版本匹配的 JS 返回长期缓存，旧地址或错误版本返回 `private, no-store`。
+- 首页、任务日志、待移除检测、偏好任务和自动登录状态在后台暂停轮询，回到前台立即刷新。读取失败逐步延长等待，卸载后忽略旧响应。保存或轮换的写入不会随轮询自动重放。
 - 页面还未挂载时，保留可见的重新加载入口；若本地脚本下载或完整性验证失败、脚本执行被 CSP 拦截、初始化抛错或超过 15 秒，显示对应提示。遇到 Firefox 白屏，先看网络面板中的主文档、登录跳转、`/static/vendor/vue-3.4.38.global.prod.js` 和控制台首条错误。不要关闭浏览器的证书或内容安全校验。
 
 手机 Firefox 偶发打不开时，先在新建的隐私标签页分别打开 `/` 与 `/api/auth/login`。当前访客首页和密码表单均使用内联样式、不依赖 Vue；已登录会话的首页会进入控制台，不能拿它代替匿名入口验证。如果两个匿名入口也打不开，优先记录浏览器错误码、失败时刻和所用网络，并核对 DNS、TLS、Cloudflare 与源站日志；只在登录后的页面失败时，再查看同源 CSS/JS、CSP/SRI、会话跳转及页面启动错误。切换 Wi-Fi/移动网络或新配置文件的对照只用于缩小范围，不能单凭恢复一次认定根因。桌面 Firefox 的窄屏测试不等于 Android GeckoView 真机验收。
@@ -121,7 +123,7 @@ Template: `dashboard.html`
 
 用途：统计卡片、运行状态条（定时同步开关 + 当前活动任务 + 停止当前）、最近推书结果。手动同步的入口在设置页（`/dashboard/settings/sync` 的手动触发区），本页不再承载。
 
-布局：标题 + 四项核心统计（小说总数 / 关注作者 / 追更系列 / 待确认）是页内第一张 `library-card`，与下方区块同一套表面（22px 圆角 + library 阴影）；不再是通栏 sticky 直角横条。卡片底部是一条**运行状态条**：左侧是定时同步全局开关（「启用/停用定时同步」，这是全局启停的唯一 UI 入口——设置页只有逐任务的 cron / 开关），右侧是有定时任务在跑时才出现的「停止当前」，中间在任务运行时显示「任务执行中 + 当前任务名（`currentTaskName`，按 `task_type` 映射成中文）+ 进度百分比」，点击进入任务日志页。
+首页统计卡展示小说总数、关注作者、追更系列和待确认数量。底部的「启用/停用定时同步」是全局开关的唯一入口，按 `enabled` 判断；旧服务未返回该字段时才用 `running`。运行状态条展示当前任务名和进度，点击进入任务日志。停止任务时，手动任务按 job ID 取消，定时任务使用调度器的停止接口。
 
 原先下方的「最近活动」时间线与「定时任务」列表面板已移除：推书列表上来后它们信息重复，任务历史归「任务日志」页、逐项调度状态归设置页的调度表。
 
@@ -228,7 +230,7 @@ APIs:
 
 Template: `dashboard_series_detail.html`
 
-用途：系列资料和章节列表。
+用途：系列资料、章节列表和跨设备继续阅读。列表使用系列详情一次返回的各章进度，结合本机未同步的进度显示阅读位置。参见[跨设备阅读进度](READING_PROGRESS_SYNC.md)。
 
 APIs:
 
@@ -244,6 +246,8 @@ APIs:
 Template: `dashboard_pending_deletions.html`
 
 用途：展示本地归档中疑似已取消收藏/追更的项目。
+
+确认前显示其他来源仍需保留的篇数（`protected_count`）和将删除的本地归档篇数（`remove_count`）。确认请求把预览的 `remove_count`、`impact_revision` 作为查询参数原样带回。若服务端返回 409，刷新列表、重看影响范围后再确认；不自动重试删除。恢复则保留归档。
 
 HTTP/业务/JSON错误与真正空列表区分。失败保留已选择的筛选和页码，提供原地“重试加载”；重试只发同一列表 GET，不启动检测、确认或恢复。请求代次保护避免旧响应覆盖新筛选。
 
@@ -261,9 +265,9 @@ Template: `dashboard_logs.html`
 
 用途：任务日志列表和详情弹窗。任务类型分为“同步任务”和“AI 任务”，默认保留最近 14 天（`sync.task_log_retention_days`，两张表共用），天数下拉提供 1 / 3 / 7 / 14 天；AI 任务支持类型、状态和时间筛选。AI 详情展示服务器安全 v1/v2 计划、Provider/模型、路由组、attempt 错误/耗时、业务校验和用量摘要；`partial` 单独标记为“部分完成”。不显示快照 hash 或输入指纹；main continue 不可用，不提供可执行继续按钮。
 
-同步任务的黄色“部分完成”只留给**真出了问题**的轮次：`aborted_reason`（熔断中止）或 `truncated`（分页触顶）。关注作者按 `user_last_synced` 轮转，每轮只覆盖 `users_limit` 个作者、必然带 `incomplete`，这种轮次由 `rotation_pending` 标记为绿色“成功”——否则耗时最大的任务永远是黄色，真正的中止就被淹没了。判定在 `webapp.py:_task_log_status_for_stats`，只置 `incomplete` 而不说明原因的站点仍然算 partial。
+同步任务可按“作者历史备份”筛选。日志结果由 `jobs/outcome.py:task_outcome` 判定：正常分批轮转可成功；中止、截断、失败项或非轮转的未完成会显示“部分完成”。已取消的任务即使有统计数据也不会显示“完成”。切换筛选时忽略旧请求的响应；开启自动刷新后，页面隐藏时暂停拉取，刷新失败保留上次结果并提示。
 
-轮转进度显示 `rotation_never_synced`（“还有 N 位作者从未同步”，单调递减到 0）或 `rotation_oldest_age_days`（“最久 X 天未同步”），**不用 `users_remaining`**——后者等于候选数减 `users_limit`，每轮恒定（生产上永远是 251），当进度看没有信息量。详情弹窗另外展示 `rotation_deprioritized`：已确认没有小说的作者（Pixiv 关注不区分插画与小说）会被降频，`NO_NOVELS_RECHECK_DAYS` 天内不占轮转槽位。
+关注新作显示历史页是否待续扫、列表变动后的重新定位次数；追更系列显示详情失败和推迟复查数量。作者历史备份另列近 30 天目录核验、最近核验正文齐全、待补正文和待续页作者数。推荐与偏好任务按已有统计显示过期数、实际推荐数和关键词清洗状态。
 
 单条日志的 `stats` 有 8 KB 上限（`webapp.py:_prune_stats_for_log`）。超限时按字段体积裁剪，被裁掉的字段在 `_pruned` 里留下“类型 + 元素数 + 字节数”。这条存在的原因是 `recommendation_run` 曾把整个候选列表（连正文摘要）写进 stats，单轮 351 KB。裁剪只作用于落库那份，运行中的进度接口读的仍是完整对象。
 
@@ -289,9 +293,13 @@ Agent批量改绑的确认快照固定所选ID和绑定；失败在活动确认�
 | `/dashboard/settings/agents` | `dashboard_settings_agents.html` | 普通 Agent 的绑定 / 提示词 / 采样参数（`#ai-agents`）、候选模型链预览 |
 | `/dashboard/settings/system` | `dashboard_settings_system.html` | 图片缓存、救援 API Token（`#rescue-api`）、统计导出、数据保留期（已确认删除记录 + 任务日志） |
 
-`system` 页的数据保留期只有两个字段：`pending_deletion_cleanup_confirmed_days`（已确认/已恢复记录留多久）与 `task_log_retention_days`（任务日志，两张表共用）。**待确认（pending）记录没有保留期**——它们必须由用户手动确认或恢复，不会到期自动消失。曾经存在的 `pending_deletion_grace_period_days` 从未被任何代码读取（当时 `cleanup_old_pending_deletions` 第一行就丢弃该参数，现在该函数已不再接收它），却在页面上写着「等待人工确认的宽限天数」，已于 2026-09-03 移除；`save_sync_settings` 会在下次保存时把这个遗留键从 YAML 里擦掉。
+`system` 页的数据保留期只有两个字段。`pending_deletion_cleanup_confirmed_days` 控制已确认或已恢复且 `keep_local=0` 的历史记录，`task_log_retention_days` 由同步与 AI 任务日志共用。待确认记录和「恢复并保留」的决定都不会到期。同步重新发现相应收藏或追更时，会撤销旧标记。
 
 保存按分区独立进行：同步页调 `PUT /api/dashboard/settings/sync`，系统页调 `PUT /api/dashboard/settings/system`。分区端点只采纳本区字段，其余字段沿用磁盘上的旧值——每页表单只含自己那一区，走全量端点会把没加载的字段写成默认值。AI 两页的配置存在数据库里，走 `ai_web.py` 的端点，不经过 `/api/dashboard/settings`。
+
+`system` 页切换按 ID 阅读私人归档时立即单独保存 `rescue_archive_read_enabled`，失败恢复原开关；未提交的保留期不会随开关一起保存。保留期单独提交，两项都必须是正整数。
+
+`sync` 页的手动和定时关注新作都读取公开、私密关注的新作列表，按全局作品预算处理积压，不再展示每轮作者数和每作者小说数这两个旧限制。作者历史备份有独立的每轮作者数与续页策略。
 
 AI 两页（models / agents）页顶共享 **AI 配置总览横幅**（`dashboard_ai_health_band.html`），数据来自只读端点 `GET /api/dashboard/ai/health`——纯数据库投影、零网络请求，可随意刷新。它把「现在到底在用什么、坏没坏」说到页面上：Provider 数、必失败数、可路由模型数、绑在坏 Provider 上的 Agent 数，以及按任务类型归并的 AI 任务失败次数（其中 `keyword_clean` 会标注为静默降级）。Agent 的红点是**继承**自它绑定的 Provider / 模型池，不是 Agent 自己坏了。
 
@@ -299,7 +307,7 @@ AI 两页（models / agents）页顶共享 **AI 配置总览横幅**（`dashboar
 
 `models` 页的模型池编辑器额外展示该池**最近的真实尝试记录**（`GET /api/dashboard/ai/model-pools/<pool_id>/attempts`）：每条显示状态、Provider / 模型、池内位置、阶段、耗时、错误 scope/category/message 与所属 job。`partial` 与 `failed` 分开显示——`partial` 是已经开始输出正文之后才失败，路由不会再转移到下一个候选。
 
-`sync` 页的调度表展示**优先级**（P1 收藏 / P2 追更系列 / P3 其余）、**可让位**标记、**下次运行时间**（`GET /api/dashboard/auto-sync/status` 的 `task_priorities` / `task_preemptible` / `task_next_run`），以及**上一轮耗时**与**预估每日占用**（`GET /api/dashboard/auto-sync/budget`）。优先级的唯一事实来源是后端 `web/managers.py:SCHEDULER_TASK_CONFIGS`，前端不另存一份；行顺序即抢槽次序。cron 输入框改动后调 `POST /api/dashboard/settings/cron-preview` 校验并列出下次 5 次触发时刻——cron 写错时调度器会静默回落到按 interval 跑，不预览就发现不了。限速区的「收藏最大页数」对应 `sync.bookmark_max_pages_per_run`，留空时回落到 `max_pages_per_run`。
+`sync` 页的调度表展示**优先级**、**可让位**标记、**下次运行时间**（`GET /api/dashboard/auto-sync/status` 的 `task_priorities` / `task_preemptible` / `task_next_run`），以及**上一轮耗时**与**预估每日占用**（`GET /api/dashboard/auto-sync/budget`）。优先级来自 `jobs/registry.py:SCHEDULER_TASK_CONFIGS`，表格行序不代表实际执行顺序。cron 输入框改动后调 `POST /api/dashboard/settings/cron-preview` 校验并列出下次 5 次触发时刻。留空按间隔运行，非空但非法的表达式无法保存。限速区的「收藏最大页数」对应 `sync.bookmark_max_pages_per_run`，留空时回落到 `max_pages_per_run`。
 
 APIs:
 
@@ -393,9 +401,9 @@ APIs:
 
 接口另外支持 `item_type`（`novel` / `series`），但仅在未指定 `content_kind` 时生效；页面固定发送 `content_kind`，因此 `item_type` 实际不参与筛选。
 
-卡片右上角的徽标除内容类型与救援状态外，还会在 `personal_relation` 为真时显示「我收藏/追更过」：该字段区分「本人收藏 / 追更」与「关注扫描 / 全量备份」两类来源。生产实测拯救成功的条目全部来自批量扫描（`bookmark` 来源为 0），不标出来就无法分辨哪些丢失内容是自己真正在乎的。
+卡片右上角的徽标除内容类型与救援状态外，还会在 `personal_relation` 为真时显示「我收藏/追更过」，区分「本人收藏 / 追更」与「关注扫描 / 全量备份」两类来源。
 
-已进入「待确认删除」（`pending`）的条目不出现在本列表：本人取消收藏 / 追更的作品以「等你决定」为准，避免同一作品同时挂在待确认与拯救两个列表里。
+已进入「待确认删除」（`pending`）的条目默认不出现在本列表，人工标记 `include` 优先。取消追更时，另有单独收藏来源的章节仍可独立判定。阅读页提示先核对移除预览，仍有其他来源的作品会保留。
 
 页面还展示目录的 `refreshed_at`，`stale` 为真时提示「数据可能已过期」。
 
@@ -405,7 +413,7 @@ API：`GET /api/dashboard/rescues`。
 
 ### Pixiv 救援油猴脚本
 
-文件：`userscripts/pixiv-rescue.user.js`（v0.12.2，无外部依赖）。安装、Token、故障排查与各版本行为见 [救援功能用户指南](RESCUE_USER_GUIDE.md)，当前发布、部署与验收状态统一见 [项目现状](STATUS.md)。
+脚本 `userscripts/pixiv-rescue.user.js` 无外部依赖。安装、Token、故障排查与各版本行为见 [救援功能用户指南](RESCUE_USER_GUIDE.md)，当前发布、部署与验收状态统一见 [项目现状](STATUS.md)。
 
 用途：当 Pixiv 原小说或系列页面删除、受限或不存在时，通过只读救援 API 在脚本自己的全屏阅读层里显示私人备份内容，并以“拯救数据”醒目标记来源；收藏 / 追更列表页把失效卡片重建为备份卡片；手机站新作页的「好P友新作」tab 改为「拯救系列」。
 
@@ -420,6 +428,7 @@ API：`GET /api/dashboard/rescues`。
 - 小说 / 系列页先请求 Pixiv 自己的 `/ajax/novel/<id>`、`/ajax/novel/series/<id>`：作品还在就不请求备份；只有 404/410 才算确认失效，403 等歧义状态按「状态不明」静默查备份，查到才打开阅读层。
 - 从救援卡片点进来的链接带 `pixiv_rescue=1`，直接打开阅读层。
 - 列表页只改 Pixiv 已经画成失效 / 空白的卡片（页面文案 `UNAVAILABLE_MARKERS` 与 `invisible-work-container` 等结构信号），健康卡片不动。
+- 列表和追更卡片的备份封面接近视口时才加载；不支持 `IntersectionObserver` 时直接加载。批量查询遇到无效响应或临时故障，至少等 15 秒再试，429 至少等 60 秒；缺少或无效 Token 时暂停同一服务和凭据的查询。系列目录单独标记未列入已核验目录的历史章节。
 
 安全边界：
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from .reading_progress import _utc
 from .utils import escape_fts_query, series_source_url
 
 # 与 novels 一致：unknown 表示本次检查没拿到可信结果，不得覆盖已有状态
@@ -30,12 +31,13 @@ class SeriesMixin:
         """更新系列状态；status 为 "unknown" 时只刷新 last_checked_at，不改写 status。"""
         if status == UNKNOWN_STATUS:
             self.conn.execute(
-                "UPDATE series SET last_checked_at = CURRENT_TIMESTAMP WHERE series_id = ?",
+                "UPDATE series SET last_confirmed_at=coalesce(last_confirmed_at,last_checked_at,'1970-01-01'), "
+                "last_checked_at = CURRENT_TIMESTAMP WHERE series_id = ?",
                 (series_id,),
             )
         else:
             self.conn.execute(
-                "UPDATE series SET status = ?, last_checked_at = CURRENT_TIMESTAMP WHERE series_id = ?",
+                "UPDATE series SET status = ?, last_confirmed_at = CURRENT_TIMESTAMP, last_checked_at = CURRENT_TIMESTAMP WHERE series_id = ?",
                 (status, series_id),
             )
         self._commit_if_needed()
@@ -100,65 +102,59 @@ class SeriesMixin:
         return cursor.rowcount if cursor.rowcount is not None else 0
 
     def get_series_detail(self, series_id: int) -> dict[str, Any] | None:
+        from ..sync.series_inventory import observed_order
+
         series_row = self.conn.execute(
             "SELECT * FROM series WHERE series_id = ?", (series_id,)
         ).fetchone()
+        rows = self.conn.execute(
+            """
+            SELECT n.novel_id, n.user_id, n.series_id, n.title, n.caption, n.visible,
+                   n.restrict_value, n.x_restrict, n.text_length, n.total_bookmarks,
+                   n.total_views, n.cover_url, n.tags_json, n.create_date, n.meta_hash,
+                   n.source_url, n.archive_dir, n.first_seen_at, n.last_seen_at, n.status,
+                   n.last_checked_at, n.last_confirmed_at, coalesce(fa.failures,0) AS fetch_fail_count,
+                   fa.retry_at AS fetch_fail_until, coalesce(rp.progress,0) AS reading_progress,
+                   coalesce(rp.status,'unread') AS reading_status, coalesce(rp.version,0) AS reading_version,
+                   rp.is_reset AS reading_is_reset, coalesce(rp.last_read_at,rp.updated_at) AS last_read_at,
+                   u.name AS author_name
+            FROM novels n
+            LEFT JOIN users u ON u.user_id = n.user_id
+            LEFT JOIN novel_fetch_attempts fa ON fa.novel_id=n.novel_id
+            LEFT JOIN reading_progress rp ON rp.novel_id=n.novel_id
+            WHERE n.series_id = ?
+            ORDER BY n.create_date, n.novel_id
+            """,
+            (series_id,),
+        )
+        novels = [dict(row, reading_is_reset=bool(row['reading_is_reset']), last_read_at=_utc(row['last_read_at']))
+                  for row in rows]
         if series_row is None:
-            novels = self.conn.execute(
-                """
-                SELECT n.*, u.name AS author_name FROM novels n
-                LEFT JOIN users u ON u.user_id = n.user_id
-                WHERE n.series_id = ?
-                ORDER BY n.create_date ASC
-                """,
-                (series_id,),
-            ).fetchall()
             if not novels:
                 return None
-            first = dict(novels[0])
+            first = novels[0]
             series_info = {
                 "series_id": series_id,
-                "title": first.get("title", f"系列 {series_id}"),
+                "title": first["title"] or f"系列 {series_id}",
                 "description": "",
-                "user_id": first.get("user_id"),
-                "author_name": first.get("author_name", "未知"),
-                "cover_url": first.get("cover_url"),
-                "total_novels": len(novels),
+                "user_id": first["user_id"],
+                "author_name": first["author_name"] or "未知",
+                "cover_url": first["cover_url"],
             }
         else:
             series_info = dict(series_row)
-            # 回退空标题和空封面到第一本小说的数据
-            novels = self.conn.execute(
-                """
-                SELECT n.*, u.name AS author_name FROM novels n
-                LEFT JOIN users u ON u.user_id = n.user_id
-                WHERE n.series_id = ?
-                ORDER BY n.create_date ASC
-                """,
-                (series_id,),
-            ).fetchall()
             if not series_info.get("title") and novels:
-                series_info["title"] = dict(novels[0]).get("title", "")
-            if not series_info.get("cover_url") and novels:
-                for n in novels:
-                    cu = dict(n).get("cover_url")
-                    if cu:
-                        series_info["cover_url"] = cu
-                        break
-        series_info["novels"] = [dict(row) for row in novels]
-        series_info["expected_count"] = (series_info.get("total_novels") or None) if series_row is not None else None
-        series_info["inventory_observed"] = bool(self.conn.execute(
-            "SELECT 1 FROM series_inventory WHERE series_id=?", (series_id,)).fetchone())
-        from ..sync.series_inventory import observed_order
+                series_info["title"] = novels[0]["title"]
+        if not series_info.get("cover_url"):
+            series_info["cover_url"] = next((row["cover_url"] for row in novels if row["cover_url"]), None)
+        series_info["expected_count"] = series_info.get("total_novels") or None
         order = {novel_id: index for index, novel_id in enumerate(observed_order(self.conn, series_id))}
+        series_info["inventory_observed"] = bool(order)
         if order:
-            series_info["novels"].sort(key=lambda row: (order.get(row["novel_id"], len(order)),
-                                                       row.get("create_date") or "", row["novel_id"]))
-        # 用本地实际记录数覆盖远端 total_novels
+            novels.sort(key=lambda row: order.get(row["novel_id"], len(order)))
+        series_info["novels"] = novels
         series_info["total_novels"] = len(novels)
-        # 计算系列总字数
-        total_text_length = sum(row.get("text_length", 0) or 0 for row in series_info["novels"])
-        series_info["total_text_length"] = total_text_length
+        series_info["total_text_length"] = sum(row["text_length"] or 0 for row in novels)
         return series_info
 
     def list_following_series(self, page: int = 1, page_size: int = 10,
@@ -309,7 +305,7 @@ class SeriesMixin:
             )
             self.conn.execute("DELETE FROM recommendation_items WHERE item_type = 'series' AND series_id = ?", (series_id,))
             self.conn.execute("DELETE FROM recommendation_feedback WHERE series_id = ?", (series_id,))
-            self.conn.execute("DELETE FROM pending_deletions WHERE item_type = 'series' AND item_id = ?", (series_id,))
+            self.conn.execute("DELETE FROM pending_deletions WHERE item_type = 'series' AND item_id = ? AND status != 'confirmed'", (series_id,))
             self.conn.execute(
                 "DELETE FROM rescue_overrides WHERE item_type = 'series' AND item_id = ?",
                 (series_id,),

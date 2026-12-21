@@ -81,7 +81,7 @@
       amend: {request_limit: '', token_limit: '', active_seconds_limit: ''},
       amendConfirmed: false, deleteConfirmed: false,
     });
-    let live = true, generation = 0, timer = null;
+    let live = true, generation = 0, timer = null, pollFailures = 0;
     const owners = new Map();
     const draftIdentity = () => JSON.stringify({form: wa.form, order: wa.order});
     function cancel(scope) {
@@ -195,7 +195,7 @@
     function poll() {
       stopPolling();
       if (!live || root.document.hidden || !wa.run || wa.run.deleted || ['succeeded', 'failed', 'invalidated', 'cancelled'].includes(wa.run.status)) return;
-      timer = root.setTimeout(async () => { timer = null; await refreshRun(); poll(); }, 2500);
+      timer = root.setTimeout(() => { timer = null; return refreshRun(); }, Math.min(60000, 2500 * 2 ** pollFailures));
     }
     function cancelRunReads(except) {
       for (const scope of Array.from(owners.keys())) if (scope !== except && !['agents', 'list', 'preview'].includes(scope)) cancel(scope);
@@ -224,7 +224,10 @@
           }
         }
       });
-      poll();
+      if (wa.selectedId === id) {
+        pollFailures = result ? 0 : Math.min(pollFailures + 1, 5);
+        poll();
+      }
       return result;
     }
     async function selectRun(id) {

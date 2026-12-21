@@ -91,6 +91,108 @@ def test_new_bookmark_source_refreshes_catalog_without_rebuilding(library, monke
     assert {row[0] for row in library.db.conn.execute("SELECT source_kind FROM rescue_catalog_sources WHERE item_id=31")} == {"bookmark", "user_backup"}
 
 
+@pytest.mark.parametrize("detail", [
+    {"novel": {"title": "missing identity"}},
+    {"novel": {"id": 8, "title": "wrong identity"}},
+])
+def test_unbookmark_detection_requires_matching_detail_identity(library, detail):
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1), _novel(9)], next_url=None)
+    library.sync(999, ["public"])
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(9)], next_url=None)
+    library.api.novel_detail = lambda novel_id: detail
+
+    stats = library.detect_unbookmarked_novels(999, ["public"])
+
+    assert stats["incomplete"] and stats["aborted_reason"] == "detail_unavailable"
+    assert library.db.get_pending_deletion_count() == 0
+
+
+def test_unbookmark_detection_does_not_create_candidate_for_bookmarked_detail(library):
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1), _novel(9)], next_url=None)
+    library.sync(999, ["public"])
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(9)], next_url=None)
+    library.api.novel_detail = lambda novel_id: {"novel": {"id": novel_id, "is_bookmarked": True}}
+
+    stats = library.detect_unbookmarked_novels(999, ["public"])
+
+    assert stats.get("skipped_bookmarked") == 1
+    assert not stats.get("new_pending") and not stats.get("incomplete")
+
+
+def test_unbookmark_detection_persists_bookmark_owner_key(library):
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1), _novel(9)], next_url=None)
+    library.sync(999, ["public"])
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(9)], next_url=None)
+    library.api.novel_detail = lambda novel_id: {"novel": {"id": novel_id}}
+
+    stats = library.detect_unbookmarked_novels(999, ["public"])
+
+    pending = library.db.conn.execute(
+        "SELECT source_key FROM pending_deletions WHERE item_type='novel' AND item_id=1"
+    ).fetchone()
+    assert stats["new_pending"] == 1 and pending[0] == "999"
+
+
+def test_unbookmark_detection_ignores_ambiguous_legacy_owner(library):
+    from pixiv_novel_sync.models import SourceRecord
+
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1)], next_url=None)
+    library.sync(999, ["public"])
+    library.db.conn.execute("DELETE FROM sources WHERE novel_id=1 AND source_key='999'")
+    library.db.upsert_source(SourceRecord(1, "bookmark_public", "7"))
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(9)], next_url=None)
+    library.api.novel_detail = lambda novel_id: pytest.fail("unknown source owner must not become a candidate")
+
+    stats = library.detect_unbookmarked_novels(999, ["public"])
+
+    assert stats["total_checked"] == 0 and stats["new_pending"] == 0
+    assert library.db.get_pending_deletion_count() == 0
+
+
+def test_returned_bookmark_clears_cross_scope_pending_and_restores_rescue_item(library):
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1)], next_url=None)
+    library.sync(999, ["public"])
+    library.db.upsert_novel_status(1, "deleted")
+    library.db.rebuild_rescue_catalog()
+    assert library.db.conn.execute(
+        "SELECT 1 FROM rescue_catalog WHERE item_type='novel' AND item_id=1"
+    ).fetchone() is not None
+    library.db.add_pending_deletion(
+        "novel", 1, "unbookmarked", "title", "author", "", "bookmark_private",
+    )
+    library.db.rebuild_rescue_catalog()
+    assert library.db.conn.execute(
+        "SELECT 1 FROM rescue_catalog WHERE item_type='novel' AND item_id=1"
+    ).fetchone() is None
+
+    result = library.sync(999, ["public"])
+
+    assert result["cleaned"] == 1
+    assert library.db.conn.execute("SELECT status FROM pending_deletions WHERE item_id=1").fetchone()[0] == "restored"
+    assert library.db.conn.execute(
+        "SELECT 1 FROM rescue_catalog WHERE item_type='novel' AND item_id=1"
+    ).fetchone() is not None
+
+
+def test_seen_bookmark_clears_only_its_owners_candidate_before_later_page_fails(library):
+    library.api.user_bookmarks_novel = lambda **params: SimpleNamespace(novels=[_novel(1), _novel(2)], next_url=None)
+    library.sync(999, ['public'])
+    for identity, owner in ((1, '999'), (2, '888')):
+        library.db.add_pending_deletion('novel', identity, 'unbookmarked', 'title', 'author', '', 'bookmark_public', owner)
+
+    def listing(**params):
+        if params.get('offset'):
+            return {'error': {'message': 'Rate Limit'}}
+        return SimpleNamespace(novels=[_novel(1), _novel(2)],
+                               next_url='https://app-api.pixiv.net/v1/user/bookmarks/novel?offset=30')
+
+    library.api.user_bookmarks_novel = listing
+    library.db.conn.execute('DELETE FROM sync_watermarks WHERE sync_type LIKE \'bookmark%\'')
+    result = library.sync(999, ['public'])
+    assert result['cleaned'] == 1 and result['aborted_reason'] == 'rate_limited'
+    assert [item['item_id'] for item in library.db.list_pending_deletions()['items']] == [2]
+
+
 def test_author_interior_replacement_requires_reconciliation(library):
     identities = [100, 90, 80, 70, 60, 50]
     def listing(*, user_id, offset=0):

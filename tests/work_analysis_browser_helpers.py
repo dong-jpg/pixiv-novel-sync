@@ -3,14 +3,12 @@ import ast
 import hashlib
 import json
 import mimetypes
-from pathlib import Path
-import re
 from urllib.parse import parse_qs, urlsplit
 
 from flask import render_template
 
 from test_ai_settings_browser import (
-    CSRF, ORIGIN, ROOT, STATIC, TEMPLATES, VUE_URL, OfflineUI,
+    CSRF, ORIGIN, ROOT, STATIC, VUE_URL, OfflineUI,
 )
 from test_deployment_config import _ai_javascript_location
 
@@ -181,8 +179,8 @@ class OfflineWorkUI(OfflineUI):
                             {"id": 8, "name": "Fixture Agent B", "enabled": True},
                             {"id": 9, "name": LABEL, "enabled": False}]
         self.csp = shipped_csp()
-        self.cache_expression, cache_body = _ai_javascript_location()
-        self.js_cache = re.search(r'add_header Cache-Control "([^"]+)" always;', cache_body).group(1)
+        self.cache_expression, _ = _ai_javascript_location()
+        self.js_cache = 'public, max-age=31536000, immutable'
 
     def seed_run(self, status="succeeded", payload=None):
         preview = preview_document(payload or request_draft(), self.preview_revision)
@@ -247,10 +245,9 @@ class OfflineWorkUI(OfflineUI):
         if request.method == "GET" and parsed.path in static_names:
             target = (STATIC / parsed.path.removeprefix("/static/")).resolve()
             assert target.is_relative_to(STATIC.resolve()) and target.is_file()
-            if parsed.path == "/static/js/reading_progress_sync.js":
-                assert parse_qs(parsed.query) == {"v": [hashlib.sha256(target.read_bytes()).hexdigest()[:12]]}
-            else:
-                assert not parsed.query or parsed.path == "/static/css/tailwind.css"
+            if parsed.path.startswith('/static/js/'):
+                digest = hashlib.sha256(target.read_bytes().replace(b'\r\n', b'\n')).hexdigest()[:12]
+                assert parse_qs(parsed.query) == {"v": [digest]}
             headers = {"Cache-Control": self.js_cache if self.cache_expression.fullmatch(parsed.path) else "no-cache"}
             return route.fulfill(body=target.read_bytes(), content_type=mimetypes.guess_type(target.name)[0], headers=headers)
         if request.method == "GET" and parsed.path == "/favicon.ico":

@@ -127,7 +127,7 @@
 ### 5.3 状态、待删除与恢复
 
 - `MUST` 支持用户、小说、系列的状态检查，并把 `normal`、`suspended`/`deleted`、`cleared`、`unknown` 等状态映射为中文 UI 标识。
-- `MUST` 检测取消收藏、取消追更、删除或受限作品，进入待删除表后提供确认删除和恢复入口；待确认（pending）记录没有宽限期、不会到期自动确认，只有已确认/已恢复记录按 `pending_deletion_cleanup_confirmed_days` 清理。
+- `MUST` 区分用户取消收藏或追更与作品被删除或受限。对待确认记录提供「确认移除」和「恢复并保留」入口。待确认记录不会到期自动确认，明确保留的决定持续到远端重新出现。只有已确认或已恢复且 `keep_local=0` 的历史记录按 `pending_deletion_cleanup_confirmed_days` 清理。
 - `MUST` 删除操作遵守外键和业务顺序，失败时保留可恢复数据，不留下孤儿关系；删除系列不得误删仍被其他关系引用的章节正文。
 
 ### 5.4 导出与阅读
@@ -150,7 +150,7 @@
 ### 7.1 任务模型
 
 - `CURRENT` CLI、Web、自动调度、偏好和推荐任务使用共享 `JobSpec`、`JobManager`、`JobRunner` 和 `execute_task`。
-- `MUST` 新增任务类型同时登记执行分派、两个标签字典（`jobs/tasks.py:_TASK_LABELS` 与 `web/managers.py:TASK_LABELS`）和 `web/utils.py:_job_spec` 分支，定时任务另补 `SCHEDULER_TASK_CONFIGS` 与设置三件套（清单见 `docs/JOB_SYSTEM.md` §4）；任务报告 source、job type、task types、统计、进度、错误和终态。
+- `MUST` 新增任务类型在 `jobs/registry.py:TASKS` 登记元数据，同步执行分派及必要的 `web/utils.py:_job_spec` 分支。定时任务另补 `SCHEDULER_TASK_CONFIGS` 与设置三件套（清单见 `docs/JOB_SYSTEM.md` §4）。任务报告 source、job type、task types、统计、进度、错误和终态。
 - `MUST` 状态至少包括 queued、running、cancel_requested 与终态 succeeded、failed、cancelled（`task_logs` 另有 `partial`）；取消是合作式的，不能伪装成失败。
 - `MUST` 同时限制同一 Web 入口的 active job，避免重复运行、重复刷新目录或并发写同一状态。
 

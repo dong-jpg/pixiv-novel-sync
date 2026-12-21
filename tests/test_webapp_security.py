@@ -440,6 +440,24 @@ def test_chinese_dashboard_token_logs_in_and_counts_failures(tmp_path, monkeypat
     assert wrong[5].status_code == 429
 
 
+class _ImageResponse:
+    def __init__(self, status_code, chunks, headers):
+        self.status_code = status_code
+        self.chunks = chunks
+        self.headers = headers
+        self.closed = False
+        self.iterated = False
+        self.chunk_size = None
+
+    def iter_content(self, chunk_size):
+        self.iterated = True
+        self.chunk_size = chunk_size
+        yield from self.chunks
+
+    def close(self):
+        self.closed = True
+
+
 def test_proxy_image_turns_non_200_into_502_and_forwards_cache_headers(tmp_path, monkeypatch):
     monkeypatch.delenv("DASHBOARD_TOKEN", raising=False)
     monkeypatch.delenv("PIXIV_FLASK_SECRET", raising=False)
@@ -449,23 +467,20 @@ def test_proxy_image_turns_non_200_into_502_and_forwards_cache_headers(tmp_path,
     client = app.test_client()
     url = "/proxy/image?url=https://i.pximg.net/c/1.jpg"
 
-    class _Resp:
-        def __init__(self, status_code, content, headers):
-            self.status_code = status_code
-            self.content = content
-            self.headers = headers
-
     seen: list[dict] = []
+    upstream_responses = []
 
     def fake_get(target, **kwargs):
         seen.append({"url": target, **kwargs})
         if len(seen) == 1:
-            return _Resp(302, b"<html>go</html>", {"Location": "https://evil.example/a"})
-        return _Resp(
-            200,
-            b"img",
-            {"Content-Type": "image/jpeg", "Content-Length": "3", "Cache-Control": "public, max-age=60"},
-        )
+            response = _ImageResponse(302, [b"<html>go</html>"], {"Location": "https://evil.example/a"})
+        else:
+            response = _ImageResponse(
+                200, [b"img"],
+                {"Content-Type": "image/jpeg", "Content-Length": "3", "Cache-Control": "public, max-age=60"},
+            )
+        upstream_responses.append(response)
+        return response
 
     monkeypatch.setattr(webapp_module.http_requests, "get", fake_get)
 
@@ -473,12 +488,15 @@ def test_proxy_image_turns_non_200_into_502_and_forwards_cache_headers(tmp_path,
     assert blocked.status_code == 502
     assert b"go" not in blocked.data
     assert seen[0]["allow_redirects"] is False
+    assert upstream_responses[0].closed
 
     ok = client.get(url, environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert ok.status_code == 200
     assert ok.data == b"img"
     assert ok.headers["Cache-Control"] == "public, max-age=60"
-    assert ok.headers["Content-Length"] == "3"
+    assert seen[1]["stream"] is True
+    assert upstream_responses[1].chunk_size == webapp_module._PROXY_IMAGE_CHUNK_SIZE
+    assert upstream_responses[1].closed
 
 
 @pytest.mark.parametrize("image_url", ["https://i.pximg.net:bad/a.jpg", "https://i.pximg.net:99999/a.jpg", "https://[invalid/a.jpg"])
@@ -496,22 +514,72 @@ def test_proxy_image_rejects_malformed_url_without_fetch(tmp_path, monkeypatch, 
 
 
 def test_proxy_image_uses_decoded_content_length(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     env_path = tmp_path / ".env"
     env_path.write_text("PIXIV_REFRESH_TOKEN=test\n", encoding="utf-8")
     app = create_app(env_path=str(env_path), start_scheduler=False)
     decoded = b"decoded image bytes"
-    monkeypatch.setattr(webapp_module.http_requests, "get", lambda *args, **kwargs: SimpleNamespace(
-        status_code=200, content=decoded,
-        headers={"Content-Type": "image/jpeg", "Content-Encoding": "gzip", "Content-Length": "99"},
-    ))
+    upstream = _ImageResponse(
+        200, [decoded],
+        {"Content-Type": "image/jpeg", "Content-Encoding": "gzip", "Content-Length": "99"},
+    )
+    monkeypatch.setattr(webapp_module.http_requests, "get", lambda *args, **kwargs: upstream)
 
     response = app.test_client().get("/proxy/image", query_string={"url": "https://i.pximg.net/a.jpg"})
     assert response.status_code == 200
     assert response.data == decoded
-    assert int(response.headers["Content-Length"]) == len(decoded)
+    assert "Content-Length" not in response.headers
     assert "Content-Encoding" not in response.headers
+    assert upstream.closed
+
+
+def test_proxy_image_rejects_declared_oversize_before_reading(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text("PIXIV_REFRESH_TOKEN=test\n", encoding="utf-8")
+    app = create_app(env_path=str(env_path), start_scheduler=False)
+    monkeypatch.setattr(webapp_module, "_PROXY_IMAGE_MAX_BYTES", 5)
+    upstream = _ImageResponse(200, [b"unread"], {"Content-Length": "6"})
+    monkeypatch.setattr(webapp_module.http_requests, "get", lambda *args, **kwargs: upstream)
+
+    response = app.test_client().get("/proxy/image", query_string={"url": "https://i.pximg.net/a.jpg"})
+
+    assert response.status_code == 502
+    assert not upstream.iterated
+    assert upstream.closed
+
+
+def test_proxy_image_caps_unknown_length_stream_and_closes_upstream(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text("PIXIV_REFRESH_TOKEN=test\n", encoding="utf-8")
+    app = create_app(env_path=str(env_path), start_scheduler=False)
+    monkeypatch.setattr(webapp_module, "_PROXY_IMAGE_MAX_BYTES", 5)
+    upstream = _ImageResponse(200, [b"abc", b"def", b"unread"], {"Cache-Control": "public, max-age=60"})
+    monkeypatch.setattr(webapp_module.http_requests, "get", lambda *args, **kwargs: upstream)
+
+    response = app.test_client().get(
+        "/proxy/image", query_string={"url": "https://i.pximg.net/a.jpg"}, buffered=False,
+    )
+    payload = b"".join(response.response)
+    response.close()
+
+    assert payload == b"abcde"
+    assert upstream.iterated
+    assert upstream.closed
+
+
+def test_proxy_image_closes_upstream_on_client_close(tmp_path, monkeypatch):
+    env_path = tmp_path / ".env"
+    env_path.write_text("PIXIV_REFRESH_TOKEN=test\n", encoding="utf-8")
+    app = create_app(env_path=str(env_path), start_scheduler=False)
+    upstream = _ImageResponse(200, [b"img"], {})
+    monkeypatch.setattr(webapp_module.http_requests, "get", lambda *args, **kwargs: upstream)
+
+    response = app.test_client().get(
+        "/proxy/image", query_string={"url": "https://i.pximg.net/a.jpg"}, buffered=False,
+    )
+    response.close()
+
+    assert upstream.iterated
+    assert upstream.closed
 
 
 def test_session_cookie_secure_reads_env_file(tmp_path, monkeypatch):

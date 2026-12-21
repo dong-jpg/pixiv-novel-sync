@@ -149,6 +149,61 @@ def test_restore_uses_last_success_from_task_logs(db_path: Path) -> None:
     assert abs(next_run - (before + 12 * 3600)) > 3600
 
 
+def test_manual_or_failed_runs_do_not_reset_schedule_or_distort_budget(db_path):
+    db = Database(db_path)
+    try:
+        _insert_task_log(db, "bookmark", "succeeded", 5.1, 5)
+        _insert_task_log(db, "bookmark", "partial", 5.1, 5)
+        _insert_task_log(db, "bookmark", "failed", 3.1, 3)
+        _insert_task_log(db, "bookmark", "succeeded", 1.1, 1)
+        db.conn.execute("UPDATE task_logs SET duration_seconds=id*10, is_auto_sync=(id<>4)")
+        db.conn.commit()
+        stats = db.get_task_duration_stats()["bookmark"]
+        assert stats["runs"] == 2 and stats["avg_duration_seconds"] == 15
+        assert stats["last_status"] == "partial" and stats["last_duration_seconds"] == 20
+    finally:
+        db.close()
+    scheduler = AutoSyncScheduler(config_path=None, env_path=None)
+    settings = _make_settings(db_path, auto_sync_bookmarks_enabled=True)
+    scheduler._restore_schedule_from_task_logs(settings)
+    last = scheduler.get_status()["task_last_run"]["bookmarks"]
+    assert abs(datetime.now(timezone.utc).timestamp() - last - 5 * 3600) < 120
+
+
+def test_finishing_task_keeps_schedule_edited_during_execution(db_path, monkeypatch):
+    settings = _make_settings(db_path, auto_sync_bookmarks_enabled=True)
+    after = _make_settings(db_path, auto_sync_bookmarks_enabled=True, auto_sync_bookmarks_interval_hours=9)
+    scheduler = AutoSyncScheduler(config_path=None, env_path=None)
+    scheduler._schedule_restored = True
+    scheduler._task_next_run["bookmarks"] = 1
+    saved = []
+
+    def execute(current, name):
+        scheduler.refresh_changed_schedules(current, after)
+        saved.append(scheduler.get_status()["task_next_run"][name])
+        return True
+
+    monkeypatch.setattr(scheduler, "_run_single_task", execute)
+    _run_one_loop_pass(scheduler, settings, monkeypatch)
+    assert saved == [scheduler.get_status()["task_next_run"]["bookmarks"]]
+
+
+def test_unavailable_analysis_does_not_block_due_sync(db_path, monkeypatch):
+    settings = _make_settings(db_path, auto_sync_bookmarks_enabled=True)
+    scheduler = AutoSyncScheduler(config_path=None, env_path=None)
+    scheduler._schedule_restored = True
+    scheduler._task_next_run["bookmarks"] = 1
+    calls = []
+
+    def unavailable(reason):
+        raise RuntimeError("unavailable")
+
+    scheduler.work_coordinator = SimpleNamespace(wake=unavailable)
+    monkeypatch.setattr(scheduler, "_run_single_task", lambda current, name: calls.append(name) or True)
+    _run_one_loop_pass(scheduler, settings, monkeypatch)
+    assert calls == ["bookmarks"]
+
+
 def test_restore_skips_failed_and_running_logs(db_path: Path) -> None:
     db = Database(db_path)
     db.init_schema()

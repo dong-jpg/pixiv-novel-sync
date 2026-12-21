@@ -72,6 +72,15 @@ def test_mount_permissions_are_checked_before_starting_server(runtime, monkeypat
     assert "container-test-password" not in message
 
 
+@pytest.mark.parametrize('arguments', [['--config', 'elsewhere'], ['--env-file=elsewhere']])
+def test_container_rejects_overridden_runtime_paths(monkeypatch, capsys, arguments):
+    monkeypatch.setattr(container.sys, 'argv', ['container', *arguments, 'db-stats'])
+    with pytest.raises(SystemExit) as stopped:
+        container.main()
+    assert stopped.value.code == 2
+    assert '容器配置路径固定' in capsys.readouterr().err
+
+
 def test_entrypoint_executes_one_cli_with_persistent_paths(runtime, monkeypatch):
     monkeypatch.chdir(runtime)
     monkeypatch.setattr(container.sys, "argv", ["container", "web-token-ui", "--host", "0.0.0.0", "--port", "5010"])
@@ -95,3 +104,30 @@ def test_compose_preserves_mutable_directories_without_injecting_stale_credentia
     assert "PIXIV_REFRESH_TOKEN" not in service["environment"]
     assert service["init"] is True
     assert "1000" in service["user"]
+
+
+def test_compose_uses_one_overridable_base_and_copies_only_installed_files():
+    root = Path(__file__).resolve().parents[1]
+    service = yaml.safe_load((root / 'compose.yaml').read_text(encoding='utf-8'))['services']['pixiv-novel-sync']
+    args = service['build']['args']
+    dockerfile = (root / 'Dockerfile').read_text(encoding='utf-8')
+    base = next(line.split('=', 1)[1] for line in dockerfile.splitlines() if line.startswith('ARG PYTHON_IMAGE='))
+    assert args['PYTHON_IMAGE'] == '${PYTHON_IMAGE:-' + base + '}'
+    assert dockerfile.count('FROM ${PYTHON_IMAGE}') == 2
+    build, runtime = dockerfile.rsplit('FROM ${PYTHON_IMAGE}', 1)
+    assert 'COPY pyproject.toml setup.py README.md LICENSE ./' in build
+    assert '!setup.py' in (root / '.dockerignore').read_text(encoding='utf-8').splitlines()
+    assert 'COPY src/' in build and 'COPY src/' not in runtime
+    assert '--prefix=/install' in build and 'COPY --from=build /install/ /usr/local/' in runtime
+    assert all(probe in runtime for probe in ('pixiv_novel_sync.webapp', 'USING fts5', 'json_each', 'sqlite_version'))
+    assert args['INSTALL_BROWSER'] == '${INSTALL_BROWSER:-false}'
+    assert "true) package='.[browser]'" in build and "false) package='.'" in build
+    assert runtime.index('if [ "$INSTALL_BROWSER" = "true" ]') < runtime.index('playwright install --with-deps chromium')
+
+
+def test_playwright_is_only_required_by_browser_and_test_extras():
+    project = (Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text(encoding='utf-8')
+    package, extras = project.split('[project.optional-dependencies]')
+    assert 'playwright' not in package
+    assert any(line.startswith('browser = ') and 'playwright' in line for line in extras.splitlines())
+    assert any(line.startswith('test = ') and 'playwright' in line for line in extras.splitlines())

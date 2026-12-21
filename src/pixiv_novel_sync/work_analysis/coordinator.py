@@ -33,17 +33,20 @@ class WorkAnalysisCoordinator:
         self.db_factory = db_factory
         self.scheduler = scheduler
         self._gate = threading.RLock()
+        self._startup_attempted = False
         self._recovered = False
         self._closed = False
         self._discovery_hook = None
+        self._probe_idle = False
         self._discovery_running = False
         self.manager.set_slot_released_callback(lambda: self.wake("slot_released"))
 
-    def set_discovery_hook(self, callback):
+    def set_discovery_hook(self, callback, *, probe_idle=False):
         if callback is not None and not callable(callback):
             raise TypeError("discovery hook must be callable")
         with self._gate:
             self._discovery_hook = callback
+            self._probe_idle = probe_idle
 
     def _discover(self, reason):
         # Planning may read a bounded work body. It must not hold the shared
@@ -67,6 +70,10 @@ class WorkAnalysisCoordinator:
     def work_control_scope(self):
         with self._gate:
             yield
+
+    @property
+    def admission_ready(self):
+        return self._recovered and not self._closed
 
     def _read(self, run_id):
         db = self.db_factory()
@@ -108,9 +115,15 @@ class WorkAnalysisCoordinator:
                 raise WorkAnalysisError("admission_unavailable", 503)
             if self._recovered:
                 return 0
+            retry = self._startup_attempted
+            self._startup_attempted = True
+            if retry and not self.manager.shared_admission_is_idle():
+                raise WorkAnalysisError("admission_unavailable", 503)
             db = self.db_factory()
             try:
-                stale_count = db.fail_stale_task_logs()
+                if retry:
+                    db.conn.execute("PRAGMA busy_timeout = 100")
+                stale_count = 0 if retry else db.fail_stale_task_logs()
                 count = db.recover_work_analyses(now=datetime.now(timezone.utc), process_start=True)
                 repaired_count = db.reconcile_work_analysis_task_logs()
             finally:
@@ -154,6 +167,25 @@ class WorkAnalysisCoordinator:
     def wake(self, reason):
         if reason not in {"created", "resumed", "completion", "slot_released", "scheduler_tick", "manual_sync"}:
             raise ValueError("invalid_work_wake")
+        if not self._recovered:
+            if (reason != "scheduler_tick" or self._closed or not self._startup_attempted
+                    or not self.manager.shared_admission_is_idle()):
+                return False
+            try:
+                self.startup_recover()
+            except Exception as error:
+                logger.warning("Work analysis startup recovery deferred (%s)", type(error).__name__)
+                return False
+        if reason == "scheduler_tick" and self._probe_idle and self.manager.shared_admission_is_idle():
+            with self._gate:
+                if self._closed or not self._recovered:
+                    return False
+            db = self.db_factory()
+            try:
+                if not db.has_analysis_work():
+                    return False
+            finally:
+                db.close()
         self._discover(reason)
         with self._gate:
             if self._closed or not self._recovered:

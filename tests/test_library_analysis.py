@@ -376,6 +376,22 @@ def test_batch_pause_resume_reuses_parent_and_prior_allocation(library):
     assert created_runs(library.db)[0]["status"] == "queued"
 
 
+def test_idle_probe_rechecks_persisted_hold_after_child_deletion(library):
+    batch = library.service.create(confirmed(library))
+    assert library.db.has_analysis_work()
+    library.service.tick()
+    before = library.service.batch(batch["batch_id"])["batch"]
+    library.service.control(batch["batch_id"], "pause", before["version"])
+    assert not library.db.library_analysis_held_work()
+    assert not library.db.has_analysis_work()
+    run = created_runs(library.db)[0]
+    library.db.request_work_analysis_stop(run["run_id"], "delete", run["version"])
+    assert library.db.library_analysis_held_work()
+    assert library.db.has_analysis_work()
+    library.service.tick()
+    assert not library.db.has_analysis_work()
+
+
 def test_late_resume_acknowledgment_cannot_clear_a_new_batch_stop(library):
     batch = library.service.create(confirmed(library))
     library.service.tick()

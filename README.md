@@ -6,9 +6,9 @@
 
 **把喜欢的小说，留在自己的书库里。**
 
-同步 Pixiv 小说收藏，归档正文，在自己的私人书库中检索、阅读与发现下一部作品。
+单用户自托管的 Pixiv 小说私人书库。把公开收藏、私密收藏、关注新作和追更系列增量归档到自己的设备，随时检索、阅读和导出。同步和阅读不需要 AI。
 
-[书库体验](#书库体验) · [快速开始](#快速开始) · [部署与安全](#部署与安全) · [可选 AI](#可选进阶) · [文档](#文档与开发)
+[Python 快速开始](#快速开始) · [NAS / Docker 安装](docs/DOCKER.md) · [备份与归档核对](#备份与归档核对) · [文档](docs/INDEX.md)
 
 ## 分支选择
 
@@ -17,13 +17,11 @@
 
 ## 书库体验
 
-- **同步与追更**：同步公开收藏、私密收藏、关注作者的作品和追更系列，可手动运行或按计划更新。
-- **本地归档**：保存正文、作者、标签、系列与已下载的封面和插图，支持全文检索和待删除恢复。
-- **移动阅读**：在手机浏览器阅读、保存阅读进度，也可导出 EPUB 到自己的阅读器。
-- **规则推荐**：依据本地统计和规则整理阅读偏好、搜索 Pixiv 并筛选候选，支持反馈及屏蔽作者、标签。
-- **本地救援**：从私人备份中查找失效作品，书库入口为 `/dashboard/novels?category=rescue`。
-- **可选偏好学习**：结合已归档作品报告和明确的读后评价生成个人偏好 / XP 画像；全库及新增作品分析受累计授权预算限制。
-- **NAS 部署**：支持单容器运行，任务在部署主机执行，配置、SQLite 和归档保存在挂载目录中。安装与旧服务器迁移见 [Docker 指南](docs/DOCKER.md)。
+- **增量同步**：手动和定时同步都优先抓新作。关注作者的历史作品由独立备份任务分批补齐。
+- **本地检索**：保存正文、作者、标签、系列、封面和插图，支持全文检索。取消收藏或追更时先预览影响，再决定是否移除。
+- **移动阅读**：跨设备同步阅读进度，也可导出 EPUB 到自己的阅读器。
+- **规则推荐**：依据本地统计生成偏好，搜索 Pixiv 并筛选候选。可选 AI 分析只在明确配置和授权后使用。
+- **本地救援**：从 `/dashboard/novels?category=rescue` 查找失效作品，可选用[油猴脚本](docs/RESCUE_USER_GUIDE.md)在原站阅读已有备份。
 
 已归档文件可以本地保存或导出阅读。网页的 Vue 和样式均随安装包提供，打开书库无需连接前端 CDN；网页数据仍需连接自己的服务器。
 
@@ -31,11 +29,11 @@
 
 救援仅读取已经存在的私人本地备份，不能恢复从未归档的作品，也不能绕过访问限制。
 
-通过 [直装链接安装用户脚本](https://raw.githubusercontent.com/dong-jpg/pixiv-novel-sync/main/userscripts/pixiv-rescue.user.js)（[源码](userscripts/pixiv-rescue.user.js)），再在脚本菜单填写已有的独立救援 Token。尚未配置 Token 时，到 `/dashboard/settings/system` 生成并妥善保存（明文只显示一次；轮换会使所有设备的旧 Token 失效）。正常可读的小说 / 系列页不请求备份内容、不替换原内容；失效或状态不明时可查询备份，显式救援链接可直接打开备份阅读层。列表页可做一次 Token 探测，只重建失效卡片；手机新作页的「拯救系列」tab 则专门展示救援系列。Token 只保存在脚本的特权存储中、通过 `Authorization` 请求头发送，不写入 Pixiv 页面 DOM、Cookie 或查询参数。
+**先核对书库地址，再填写独立救援 Token。** [直装脚本](https://raw.githubusercontent.com/dong-jpg/pixiv-novel-sync/main/userscripts/pixiv-rescue.user.js)预设作者自用服务器。使用其他服务器时，请按[救援指南](docs/RESCUE_USER_GUIDE.md)调整[脚本源码](userscripts/pixiv-rescue.user.js)里的 `DEFAULT_API_ORIGIN` 和 `@connect`，避免自动更新覆盖自定义地址。脚本菜单只能设置或清除 Token。
 
-脚本预设当前自用服务器，支持的管理器可通过同一 GitHub 来源检查更新，无需上架油叉；若浏览器只显示源码，按救援指南从链接或源码导入。
+确认地址后，在脚本菜单填写已有的救援 Token。首次使用可到 `/dashboard/settings/system` 生成并妥善保存。明文只显示一次，轮换会使所有设备的旧 Token 失效。Token 只保存在脚本的特权存储中，通过 `Authorization` 请求头发送，不写入 Pixiv 页面 DOM、Cookie 或查询参数。
 
-这需要支持用户脚本扩展的浏览器；安卓原生 Chrome 默认不支持。安装与连接设置见 [救援指南](docs/RESCUE_USER_GUIDE.md)。
+正常可读的小说或系列页保留原内容，失效或状态不明时可查询备份，显式救援链接可直接打开备份阅读层。列表页只重建失效卡片，手机新作页的「拯救系列」标签单独展示救援系列。需要支持用户脚本扩展的浏览器，安卓原生 Chrome 默认不支持。
 
 ## 快速开始
 
@@ -69,6 +67,8 @@ Windows PowerShell：
 pip install -e .
 ~~~
 
+默认安装支持手动录入凭据。需要浏览器自动登录或自动刷新网页 Cookie 时，在同一环境运行 `python -m pip install -e ".[browser]"`，再运行 `python -m playwright install chromium`。
+
 ### 3. 复制本地配置
 
 首次安装时复制示例；已有配置请勿覆盖。
@@ -97,17 +97,58 @@ pixiv-novel-sync web-token-ui
 
 访问 [本地书库](http://127.0.0.1:5010/dashboard)。默认仅监听 `127.0.0.1:5010`，不直接对公网开放。
 
-在 Dashboard 中启动同步，或另开位于项目目录、已激活虚拟环境的终端执行：
+使用 wheel 安装时，从同一版本的源码获取配置模板和可选油猴脚本。在存放配置的工作目录执行 `pixiv-novel-sync --config config/config.yaml --env-file .env web-token-ui`。维护和同步命令也把这两个参数放在子命令前，避免虚拟环境位于其他目录时读错配置。
+
+推荐在 Dashboard 中启动同步。若改用 CLI，先停止同一书库的 Web 服务和独立定时器，再在已激活虚拟环境的项目目录执行。不同进程不共用任务槽。
 
 ~~~bash
 pixiv-novel-sync sync bookmark following_novels subscribed_series
 ~~~
 
+### 备份与归档核对
+
+在与 Web 服务相同的工作目录和配置环境下运行。以下命令不访问 Pixiv，也不会初始化不存在的书库。快照所在目录须事先建立，目标文件必须不存在。
+
+~~~bash
+pixiv-novel-sync backup-db /path/to/backups/library.db
+pixiv-novel-sync verify-backup /path/to/backups/library.db --work-dir /path/to/scratch
+pixiv-novel-sync db-space
+pixiv-novel-sync archive-audit
+pixiv-novel-sync archive-audit --verify-assets
+pixiv-novel-sync archive-audit --verify-text --verify-assets
+~~~
+
+`backup-db` 使用 SQLite 在线备份并在副本上执行 `quick_check`。不要使用 `-wal`、`-shm`、`-journal` 结尾的附属文件名。
+
+`verify-backup` 只读指定的独立快照。它会在临时目录中复制一份，核对 SHA-256、关键表、`integrity_check` 和外键并输出汇总，退出后清理试恢复副本。`--work-dir` 指定已存在且有足够空间的目录，省略时使用系统临时目录。异地传输后可用 `--sha256 <原快照的64位摘要>` 比对来源。旁边还有 SQLite 附属文件的快照不参与试恢复。不要自行删除原库的 WAL。
+
+`db-space` 只读统计库大小、空闲页、原文为空的行数以及同时存在原文和 Markdown 的字节量。`markdown_only` 是需保留兜底的记录。`markdown_with_raw_bytes` 不等于可直接释放的磁盘空间，命令不会清库或压缩。
+
+`archive-audit` 默认只读，仅输出汇总数量。`missing_registered_dirs` 表示登记路径未命中，不等于正文丢失。`ownership_conflicts` 表示目录被其他作品登记或引用。它与 `multiple_dirs`、`different_text_versions`、`split_assets` 和 `misplaced_assets` 均需要人工核对。
+
+分析**已脱敏的任务日志副本**时，也可只读地汇总最近 14 天的 11 类自动任务。汇总不读取日志正文、执行参数或私密数据库之外的文件。不要在生产服务器安装开发依赖，或在此检查中打开唯一的生产库。
+
+~~~bash
+python scripts/summarize_task_logs.py /path/to/redacted-library.db --days 14
+~~~
+
+默认只查附件存在且非空。`--verify-assets` 还会分块读取有有效摘要的归档附件，输出 `asset_hash_checked`（已核对记录）、`asset_hash_mismatches`（不匹配记录）和 `asset_hash_unavailable`（没有可用摘要）。同一路径只读一次。`asset_paths_checked` 统计独立路径，`asset_paths_unmatched` 表示没有任何记录与文件内容匹配，`asset_paths_mixed` 表示同一路径同时有匹配和不匹配的记录。旧版可能将不同网址的同名图片写入同一路径，新下载的文件按网址摘要分别保存。大库建议在低负载时运行。与路径修正同时使用时，摘要不匹配或无法校验的作品不修正。命令执行成功仍需核对异常计数，运行失败返回 1，选项错误返回 2。
+
+`--verify-text` 逐篇核对数据库原文 SHA-256，并在已登记或可唯一定位的目录比对 TXT 与 Markdown，忽略换行格式差异。`empty_database_text` 统计标记有正文但原文为空的记录，`text_hash_mismatches` 表示库内摘要不符，`unresolved_text_dirs` 表示无法确定比对目录。`txt_mismatches` 和 `markdown_mismatches` 包括应有文件缺失、编码损坏或内容不同，`*_unverifiable` 表示缺少库内比对文本。关闭某种输出时仍核对已存在的文件。该选项不会重写正文。
+
+若需修正作者改名等造成的失配，先停止所有写入并确认公开、私密库挂载正确，再运行 `pixiv-novel-sync archive-audit --repair-paths --backup /path/to/backups/before-repair.db`。仅在快照校验成功、目录唯一、范围和作者及作品 ID 一致、正文与已启用的 Markdown 匹配、附件归属明确时更新 `archive_dir`。不搬移或删除文件，不合并多个版本。执行后再跑一次只读核对。
+
+数据库快照不含外部归档或配置。另行加密备份配置、密钥和公开/私密归档到其他设备。恢复时先停服务，在空目录还原配套文件和数据库，避免混入旧 WAL/SHM，再检查副本、抽读正文和图片，确认无误才启用调度。
+
 ## 部署与安全
 
 **NAS 推荐使用 [Docker Compose](docs/DOCKER.md)**：准备 `config/config.yaml`、`config/.env` 和数据目录，设置访问密码及目录权限后运行 `docker compose up -d --build`。只运行一个应用容器，SQLite 数据库放在 NAS 本地存储卷；默认镜像使用手动 Token/Cookie，可选构建包含自动登录浏览器的镜像。原云端执行方案已移除，旧服务停用及数据迁移见指南。
 
-Linux Web 部署入口是 [deploy.sh](deploy.sh)，使用 APT、Nginx 与 systemd，并配置虚拟环境。执行前先审阅脚本并备份；新安装默认 main（可设 `PIXIV_BRANCH=ai-writing`）。更新保留当前分支，只从 `origin/main` 或 `origin/ai-writing` 快进，有未提交代码或分叉时中止。[update.sh](update.sh)保留配置与旧提交记录，并核对本机健康接口；它不代替数据库和归档备份。
+Linux Web 部署入口是 [deploy.sh](deploy.sh)，使用 APT、Nginx 与 systemd，并配置虚拟环境。执行前先审阅脚本并备份；新安装默认 main（可设 `PIXIV_BRANCH=ai-writing`）。更新保留当前分支，只从 `origin/main` 或 `origin/ai-writing` 快进，有未提交代码或分叉时中止。
+
+新装和升级共用 [Nginx 站点安装器](scripts/install_nginx.sh)。自建站点请在运行脚本的 shell 中导出 `PIXIV_SERVER_NAME`、`PIXIV_SSL_CERTIFICATE` 和 `PIXIV_SSL_CERTIFICATE_KEY`，分别指向自己的域名、证书和私钥文件。安装器保留默认站点，检查证书文件并备份已有站点配置。配置检查或重载失败时尝试恢复原站点。该回滚仅覆盖 Nginx 站点配置，不回退代码、虚拟环境或数据库。
+
+本版 [update.sh](update.sh) 在拉取代码前备份配置、创建并校验 SQLite 快照，失败即停止。首次从旧版升级须先独立备份。旧脚本没有这一步，单独复制新版脚本到不支持 `backup-db` 的旧环境也会在更新前停止。升级前核对运行环境指向正确书库，留足快照空间，定期将 `.backup` 中的历史快照转移到其他设备。脚本保留旧提交记录并核对本机健康接口，不删除旧备份，也不备份外部归档。
 
 [scripts/install_server.sh](scripts/install_server.sh) 仅用于独立 timer 同步，安装 `pixiv-novel-bookmarks.service/timer`，不覆盖 Web 服务。旧版同名 timer 需先确认任务结束并停止、禁用，再迁移；同一书库只保留一个自动同步入口。
 
@@ -142,6 +183,7 @@ Linux Web 部署入口是 [deploy.sh](deploy.sh)，使用 APT、Nginx 与 system
 - [修复与优化实施计划](docs/IMPLEMENTATION_PLAN.md)：分阶段任务、依赖和验收标准。
 - [前端 API 契约](docs/frontend-api-contract.md) 与 [页面清单](docs/frontend-pages.md)：接口、路由和前端入口。
 - [开发约定](CLAUDE.md)：目录结构、命令与代码约定。
+- [贡献说明](CONTRIBUTING.md)：如何复现问题、运行检查及提交可公开的反馈。
 
 代码位于 [src/pixiv_novel_sync/](src/pixiv_novel_sync/)。安装测试依赖并运行：
 
@@ -149,6 +191,8 @@ Linux Web 部署入口是 [deploy.sh](deploy.sh)，使用 APT、Nginx 与 system
 pip install -e ".[test]"
 python -m pytest -q
 ~~~
+
+前端脚本回归还需要 Node.js，浏览器回归和可选的浏览器登录需要 Playwright 的 Chromium（`python -m playwright install chromium`）。改动模板样式后用 `python scripts/build_tailwind_css.py --check` 检查提交的 CSS。
 
 ## 许可证与反馈
 

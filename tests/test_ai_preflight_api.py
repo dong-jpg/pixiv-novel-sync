@@ -203,9 +203,36 @@ def test_preflight_http_limits_and_missing_agent(preflight_api):
     too_large = client.post(path, data=b"{}", content_type="application/json",
                             environ_overrides={"CONTENT_LENGTH": str(16 * 1024 * 1024 + 1)})
     assert too_large.status_code == 413
+    assert too_large.get_json()["detail"] == {"max_bytes": 16 * 1024**2}
     missing = client.post("/api/dashboard/ai/agents/99999999/preflight",
                           json={"messages": [{"role": "user", "content": "test"}]})
     assert missing.status_code == 404
+
+
+def test_dashboard_request_limits_allow_larger_preflight_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("PIXIV_FLASK_SECRET", "request-limits-test-secret")
+    env_path = tmp_path / ".env"
+    env_path.write_text("PIXIV_REFRESH_TOKEN=test\n", encoding="utf-8")
+    app = create_app(env_path=str(env_path), start_scheduler=False)
+    client = app.test_client()
+    normal = "/api/dashboard/novels/export-epub"
+    preflight = "/api/dashboard/ai/agents/99999999/preflight"
+    standard_limit = 2 * 1024**2
+    preflight_limit = 16 * 1024**2
+    try:
+        assert app.config["MAX_CONTENT_LENGTH"] == standard_limit
+        response = client.post(normal, data=b"{}".ljust(standard_limit), content_type="application/json")
+        assert response.status_code == 400 and response.get_json()["error"] == "novel_ids required"
+        payload = b'{"messages":[{"role":"user","content":"test"}]}'
+        response = client.post(preflight, data=payload.ljust(preflight_limit), content_type="application/json")
+        assert response.status_code == 404
+        for path, limit in ((normal, standard_limit), (preflight, preflight_limit)):
+            response = client.post(path, data=b"{}".ljust(limit + 1), content_type="application/json")
+            assert response.status_code == 413
+            assert response.get_json()["error"] == "请求体超过允许大小"
+            assert response.get_json()["detail"] == {"max_bytes": limit}
+    finally:
+        app.extensions["pixiv_novel_sync.ai_service"].close()
 
 
 def test_bounded_reader_checks_unknown_length_stream_before_json_parse():

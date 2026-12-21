@@ -125,9 +125,6 @@ class SchemaMixin:
         CREATE INDEX IF NOT EXISTS idx_novels_series_id ON novels(series_id);
         CREATE INDEX IF NOT EXISTS idx_novels_last_seen_at ON novels(last_seen_at DESC);
 
-        -- Phase 5性能:高频WHERE条件索引
-        CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
-
         CREATE TABLE IF NOT EXISTS web_auth_sessions (
             token_hash TEXT PRIMARY KEY,
             credential_version TEXT NOT NULL,
@@ -140,6 +137,7 @@ class SchemaMixin:
         )
         # 迁移：为旧版 users 表添加 status、last_checked_at、restricted_streak 字段
         self._migrate_users_table()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_users_status ON users(status)")
         # 修复：重置错误标记为 cleared 的用户状态
         self._fix_cleared_status()
         # 迁移：为 novels 表添加 status 和 last_checked_at 字段
@@ -186,6 +184,14 @@ class SchemaMixin:
             migrate_library_analysis(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS novel_fetch_attempts(
                 novel_id INTEGER PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0, retry_at TEXT)""")
+            migrated = conn.execute("SELECT 1 FROM sync_watermarks WHERE sync_type='migration' AND key='fetch_attempts_v1'").fetchone()
+            if not migrated:
+                conn.execute("""INSERT INTO novel_fetch_attempts(novel_id,failures,retry_at)
+                    SELECT novel_id,coalesce(fetch_fail_count,0),fetch_fail_until FROM novels
+                    WHERE fetch_fail_count>0 OR fetch_fail_until IS NOT NULL
+                    ON CONFLICT(novel_id) DO UPDATE SET failures=max(failures,excluded.failures),
+                        retry_at=nullif(max(coalesce(retry_at,''),coalesce(excluded.retry_at,'')),'')""")
+                conn.execute("INSERT INTO sync_watermarks(sync_type,key,value_json) VALUES('migration','fetch_attempts_v1','{}')")
             conn.execute("""CREATE TABLE IF NOT EXISTS following_feed_pending(
                 owner_id INTEGER NOT NULL, novel_id INTEGER NOT NULL, author_id INTEGER NOT NULL,
                 scope TEXT NOT NULL CHECK(scope IN ('public','private')), retry_at TEXT,
@@ -442,6 +448,8 @@ class SchemaMixin:
             self.conn.execute("ALTER TABLE novels ADD COLUMN status TEXT NOT NULL DEFAULT 'unknown'")
         if "last_checked_at" not in columns:
             self.conn.execute("ALTER TABLE novels ADD COLUMN last_checked_at TEXT")
+        if "last_confirmed_at" not in columns:
+            self.conn.execute("ALTER TABLE novels ADD COLUMN last_confirmed_at TEXT")
         # source_url 是 novel_id 的确定性投影，整列一次回填即可；之后 upsert_novel
         # 负责维护。它给「Pixiv 原站还在不在」提供一个不依赖 status 推断的判定入口。
         if "source_url" not in columns:
@@ -712,6 +720,8 @@ class SchemaMixin:
             self.conn.execute("ALTER TABLE series ADD COLUMN status TEXT NOT NULL DEFAULT 'unknown'")
         if "last_checked_at" not in columns:
             self.conn.execute("ALTER TABLE series ADD COLUMN last_checked_at TEXT")
+        if "last_confirmed_at" not in columns:
+            self.conn.execute("ALTER TABLE series ADD COLUMN last_confirmed_at TEXT")
         if "source_url" not in columns:
             self.conn.execute("ALTER TABLE series ADD COLUMN source_url TEXT")
         missing_url = self.conn.execute(
@@ -738,6 +748,15 @@ class SchemaMixin:
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS recommendation_series_cache (
+                owner_id INTEGER NOT NULL,
+                series_id INTEGER NOT NULL,
+                total_length INTEGER NOT NULL,
+                chapter_count INTEGER NOT NULL,
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (owner_id, series_id)
             );
 
             CREATE TABLE IF NOT EXISTS recommendation_runs (
@@ -968,10 +987,12 @@ class SchemaMixin:
                 author_name TEXT,
                 cover_url TEXT,
                 source_type TEXT,
+                source_key TEXT,
                 detected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 status TEXT NOT NULL DEFAULT 'pending',
                 confirmed_at TEXT,
                 restored_at TEXT,
+                keep_local INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(item_type, item_id)
             );
             CREATE INDEX IF NOT EXISTS idx_pending_deletions_status ON pending_deletions(status);
@@ -979,6 +1000,12 @@ class SchemaMixin:
             CREATE INDEX IF NOT EXISTS idx_pending_deletions_item_type_status ON pending_deletions(item_type, status);
             """
         )
+
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(pending_deletions)")}
+        if "keep_local" not in columns:
+            self.conn.execute("ALTER TABLE pending_deletions ADD COLUMN keep_local INTEGER NOT NULL DEFAULT 0")
+        if "source_key" not in columns:
+            self.conn.execute("ALTER TABLE pending_deletions ADD COLUMN source_key TEXT")
 
     def _migrate_sync_watermarks_table(self) -> None:
         """创建同步水位线表"""

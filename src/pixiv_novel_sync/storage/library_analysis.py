@@ -14,13 +14,21 @@ from .work_analysis import common as c
 
 
 BUDGET_KEYS = ("request_limit", "token_limit", "active_seconds_limit")
-ACTIVE_BATCHES = ("queued", "scanning", "waiting")
-LIVE_WORK = ("queued", "running", "pausing", "cancelling")
 HOLD_SELECT = (
     "SELECT t.target_id,t.run_id,t.held,t.batch_id,b.status AS batch_status,b.version AS batch_version,"
     "r.status,r.reason,r.version,r.deleted_at,r.epoch,r.owner_token,r.manifest_fingerprint,r.configuration_fingerprint "
     "FROM library_analysis_targets t JOIN library_analysis_batches b ON b.batch_id=t.batch_id "
     "LEFT JOIN work_analysis_runs r ON r.run_id=t.run_id "
+)
+ACTIONABLE_HOLDS = (
+    HOLD_SELECT + "WHERE t.held=1 AND "
+    "(r.run_id IS NULL OR r.deleted_at IS NOT NULL OR r.status IN ('succeeded','failed','invalidated') OR "
+    "b.status NOT IN ('paused','cancelled','failed') OR r.status IN ('queued','running','pausing','cancelling') "
+    "OR (r.status='paused' AND r.reason='sync_yield'))"
+)
+DUE_POLICY = (
+    "SELECT * FROM library_analysis_policy WHERE id=1 AND enabled=1 "
+    "AND (next_run_at IS NULL OR next_run_at<=:now)"
 )
 
 
@@ -138,6 +146,7 @@ DDL = (
     """CREATE INDEX IF NOT EXISTS library_analysis_seen_identity
         ON library_analysis_targets(source_kind,source_id,content_fingerprint,configuration_fingerprint)""",
     "CREATE INDEX IF NOT EXISTS library_analysis_target_run ON library_analysis_targets(run_id,status)",
+    "CREATE INDEX IF NOT EXISTS library_analysis_held_target ON library_analysis_targets(held) WHERE held=1",
 )
 
 
@@ -351,10 +360,7 @@ class LibraryAnalysisMixin:
         params = () if batch_id is None else (c.hex_id(batch_id, 32),)
         extra = "" if batch_id is None else " AND b.batch_id=?"
         return [dict(row) for row in self.conn.execute(
-            HOLD_SELECT + "WHERE t.held=1 AND "
-            "(r.run_id IS NULL OR r.deleted_at IS NOT NULL OR r.status IN ('succeeded','failed','invalidated') OR "
-            "b.status NOT IN ('paused','cancelled','failed') OR r.status IN ('queued','running','pausing','cancelling') "
-            "OR (r.status='paused' AND r.reason='sync_yield'))" + extra + " ORDER BY t.rowid LIMIT 128", params)]
+            ACTIONABLE_HOLDS + extra + " ORDER BY t.rowid LIMIT 128", params)]
 
     def get_library_analysis_hold(self, target_id):
         with self.read_transaction() as conn:
@@ -387,8 +393,8 @@ class LibraryAnalysisMixin:
 
     def library_analysis_due_policy(self):
         with self.read_transaction() as conn:
-            row = conn.execute("SELECT * FROM library_analysis_policy WHERE id=1").fetchone()
-            if not row["enabled"] or (row["next_run_at"] is not None and row["next_run_at"] > c.stamp()):
+            row = conn.execute(DUE_POLICY, {"now": c.stamp()}).fetchone()
+            if row is None:
                 return None
             if conn.execute("SELECT 1 FROM library_analysis_batches WHERE origin='policy' AND status IN ('queued','scanning','waiting') LIMIT 1").fetchone():
                 return None

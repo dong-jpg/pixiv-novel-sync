@@ -65,16 +65,6 @@
           <h3 class="text-sm font-bold text-gray-900 mb-3">功能选项</h3>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-y-3 gap-x-6">
             <label class="flex items-center gap-3 cursor-pointer group">
-              <input type="checkbox" v-model="settings.enabled" class="w-4 h-4 text-brand-500 bg-white border-gray-300 rounded focus:ring-brand-500">
-              <span class="text-sm text-gray-700">启用全局同步</span>
-              <span class="text-[11px] text-pixiv-gray">关掉后定时任务不再排队，手工触发仍可用</span>
-            </label>
-            <label class="flex items-center gap-3 cursor-pointer group">
-              <input type="checkbox" v-model="settings.initial_manual_only" class="w-4 h-4 text-brand-500 bg-white border-gray-300 rounded focus:ring-brand-500">
-              <span class="text-sm text-gray-700">首次仅允许手工触发</span>
-              <span class="text-[11px] text-pixiv-gray">库还是空的时候，定时任务先不跑</span>
-            </label>
-            <label class="flex items-center gap-3 cursor-pointer group">
               <input type="checkbox" v-model="settings.download_assets" class="w-4 h-4 text-brand-500 bg-white border-gray-300 rounded focus:ring-brand-500">
               <span class="text-sm text-gray-700">下载封面与插图资源</span>
             </label>
@@ -156,18 +146,8 @@
 
         <div class="pt-6 border-t border-gray-100">
           <h3 class="text-sm font-bold text-gray-900 mb-1">关注作者</h3>
-          <p class="text-xs text-pixiv-light mb-3">定时任务读取关注新作并续跑积压；历史作品由定时备份分批补齐。</p>
+          <p class="text-xs text-pixiv-light mb-3">手动与定时同步都读取公开和私密关注的新作，按全局作品预算处理积压；历史作品由作者备份分批核验。</p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">每作者最大篇数（留空不限）</label>
-              <input type="number" v-model.number="settings.following_max_novels_per_author" min="1" placeholder="不限" class="block w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-brand-500">
-              <p class="mt-1 text-xs text-pixiv-light">用于手动扫描作者；定时新作同步使用全局作品数预算。</p>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">每轮扫描用户数（0=全部）</label>
-              <input type="number" v-model.number="settings.auto_sync_following_novels_users_limit" min="0" class="block w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-brand-500">
-              <p class="mt-1 text-xs text-pixiv-light">用于手动扫描作者；定时备份作者数单独设置。</p>
-            </div>
             <div>
               <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">备份最大页数（留空=200）</label>
               <input type="number" v-model.number="settings.user_backup_max_pages_per_run" min="1" placeholder="200" class="block w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-brand-500">
@@ -187,7 +167,7 @@
             <div>
               <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">系列最大页数（留空跟随全局）</label>
               <input type="number" v-model.number="settings.series_max_pages_per_run" min="1" class="block w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-brand-500">
-              <p class="mt-1 text-xs text-pixiv-light">系列章节列表专用；配小了长系列的缺章永远补不齐</p>
+              <p class="mt-1 text-xs text-pixiv-light">系列章节列表专用；长系列达到上限时，下轮从已保存的位置继续核验。</p>
             </div>
             <div>
               <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">每轮同步系列数（0=全部）</label>
@@ -289,7 +269,7 @@
                   <td class="px-4 py-2 min-w-[15rem]">
                     <div class="flex items-center gap-2">
                       <input type="text" v-model="settings[task.cronKey]"
-                             @change="previewCron(task)" @keyup.enter="previewCron(task)"
+                             @input="invalidateCron(task)" @change="previewCron(task)" @keyup.enter="previewCron(task)"
                              placeholder="如 0 3 * * *"
                              :class="cronInvalid(task) ? 'border-red-400 bg-red-50' : 'border-gray-200'"
                              class="w-36 px-2 py-1.5 font-mono border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500">
@@ -325,9 +305,8 @@
             </table>
           </div>
           <p class="px-4 py-2.5 text-xs text-pixiv-gray bg-gray-50/60 border-t border-gray-100">
-            标「可让位」的长任务会为更高优先级任务提前让出槽位，下轮从水位续跑；不可让位的任务
-            （如追更系列）每轮从头重走，打断等于白跑。新的间隔和 cron 保存后立刻重算下次运行时间，无需重启。
-            <strong>cron 留空或写错时调度器会静默按间隔跑</strong>，所以上面的 cron 状态提示要看一眼。
+            标「可让位」的任务可为更高优先级的任务让出执行时间。修改间隔或 cron 并保存后会重算下次运行时间，无需重启。
+            <strong>cron 留空时按间隔运行；表达式无效时无法保存。</strong>
           </p>
         </div>
 
@@ -519,11 +498,13 @@
       // 页面加载时不批量预览（11 行就是 11 个请求）：已保存表达式的合法性与频率由
       // budget 端点一并给出，逐次触发时刻按需再取。
       const cronPreviews = reactive({});
+      const invalidateCron = task => { cronPreviews[task.key] = {edited: true}; };
 
       const cronPreview = (task) => cronPreviews[task.key] || {};
 
       const cronInvalid = (task) => {
         const preview = cronPreviews[task.key];
+        if (preview?.edited) return false;
         if (preview && preview.checked) return preview.valid === false && preview.empty !== true;
         const saved = taskBudget(task);
         return !!(saved.cron && saved.cron_valid === false);
@@ -531,6 +512,7 @@
 
       const cronHint = (task) => {
         const preview = cronPreviews[task.key];
+        if (preview?.edited) return { text: '待校验', tone: 'text-pixiv-light' };
         if (preview && preview.loading) return { text: '校验中…', tone: 'text-pixiv-light' };
         if (preview && preview.error) return { text: preview.error, tone: 'text-red-600' };
         if (preview && preview.checked) {
@@ -541,7 +523,7 @@
             };
           }
           if (preview.empty) return { text: '留空：按左侧间隔小时数运行', tone: 'text-pixiv-light' };
-          if (!preview.valid) return { text: 'cron 表达式无法解析，保存后会退回按间隔运行', tone: 'text-red-600' };
+          if (!preview.valid) return { text: 'cron 表达式无法解析，请修正或清空后保存', tone: 'text-red-600' };
           return { text: `合法：每天 ${preview.runs_per_day} 次`, tone: 'text-emerald-700' };
         }
         const saved = taskBudget(task);
@@ -554,21 +536,26 @@
       async function previewCron(task) {
         if (!settings.value) return;
         const expr = settings.value[task.cronKey] || '';
-        cronPreviews[task.key] = { loading: true, checked: false };
+        const timezone = settings.value.auto_sync_timezone;
+        const requestId = Symbol();
+        cronPreviews[task.key] = { loading: true, checked: false, requestId };
+        const current = () => cronPreviews[task.key]?.requestId === requestId
+          && (settings.value?.[task.cronKey] || '') === expr && settings.value?.auto_sync_timezone === timezone;
         try {
           const res = await window.csrfFetch('/api/dashboard/settings/cron-preview', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cron: expr, timezone: settings.value.auto_sync_timezone, count: 5 }),
+            body: JSON.stringify({ cron: expr, timezone, count: 5 }),
           });
           const data = await res.json().catch(() => ({}));
+          if (!current()) return;
           if (!res.ok || !data.ok) {
             cronPreviews[task.key] = { checked: false, error: window.errorText(data, res) };
             return;
           }
           cronPreviews[task.key] = Object.assign({}, data.data, { checked: true, loading: false });
         } catch (err) {
-          cronPreviews[task.key] = { checked: false, error: String(err) };
+          if (current()) cronPreviews[task.key] = { checked: false, error: String(err) };
         }
       }
 
@@ -599,7 +586,7 @@
       // 只发本分区端点：拆页后这份表单里没有系统页的字段，走全量端点会把
       // pending_deletion_* 之类没加载的字段写成默认值（后端逐字段 payload.get 的语义）。
       async function saveSettings() {
-        if (!settings.value) return;
+        if (!settings.value || saving.value) return;
         saving.value = true;
         saveMessage.value = '';
         try {
@@ -626,10 +613,6 @@
           saving.value = false;
         }
       }
-      // 手动触发。id 是 task_logs 的 task_type，也就是 webapp.py task_map 的键——
-      // 「同步追更系列」曾经发 subscribed_series 而 task_map 里没有这个键，必然 400
-      // （专门的追更系列路由是连字符的 /api/dashboard/sync/subscribed-series）。
-      // 现在 task_map 覆盖全部 11 个调度任务，按钮也一并补齐。
       const manualButtons = [
         { id: 'bookmark', label: '同步收藏', class: 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100 focus:ring-blue-500' },
         { id: 'subscribed_series', label: '同步追更系列', class: 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 focus:ring-purple-500' },
@@ -687,7 +670,7 @@
         timezones, schedulerTasks, schedulerStatus, schedulerTaskMeta,
         budget, taskBudget,
         formatNextRun, formatDuration, formatPercent, formatIsoMoment,
-        cronPreview, cronInvalid, cronHint, previewCron, clearCronPreviews,
+        cronPreview, cronInvalid, cronHint, previewCron, clearCronPreviews, invalidateCron,
         manualButtons, triggering, manualLogs, manualJobLink, dirty, triggerManualTask,
       };
     }

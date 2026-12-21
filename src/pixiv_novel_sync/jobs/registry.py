@@ -14,14 +14,16 @@ class TaskDefinition:
     setting_prefix: str | None = None
     priority: int = 3
     preemptible: bool = False
+    manual_label: str | None = None
 
 
 TASKS = (
-    TaskDefinition("bookmark", "同步收藏小说", "收藏小说", "bookmarks", "bookmarks", 1),
+    TaskDefinition("bookmark", "同步收藏小说", "收藏小说", "bookmarks", "bookmarks", 1, manual_label="同步收藏"),
     TaskDefinition(
         "subscribed_series", "同步追更系列", "订阅系列", "subscribed_series", "subscribed_series", 2
     ),
-    TaskDefinition("following_users", "同步关注用户列表", "关注用户", "following_list", "following_list"),
+    TaskDefinition("following_users", "同步关注用户列表", "关注用户", "following_list", "following_list",
+                   manual_label="同步关注用户"),
     TaskDefinition(
         "following_novels",
         "同步关注用户小说",
@@ -29,6 +31,7 @@ TASKS = (
         "following_novels",
         "following_novels",
         preemptible=True,
+        manual_label="同步关注小说",
     ),
     TaskDefinition(
         "user_status", "检查用户状态", "用户状态检查", "user_status", "user_status", preemptible=True

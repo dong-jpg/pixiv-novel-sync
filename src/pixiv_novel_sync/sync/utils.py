@@ -6,6 +6,7 @@ code organization and reusability.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from functools import wraps
@@ -310,6 +311,20 @@ def _to_plain(value: Any) -> Any:
     if hasattr(value, "__dict__"):
         return {str(key): _to_plain(item) for key, item in vars(value).items() if not key.startswith("_")}
     return str(value)
+
+
+def asset_filename(url: str) -> str:
+    suffix = Path(_filename_from_url(url)).suffix.lower()
+    if not re.fullmatch(r'\.[a-z0-9]{1,10}', suffix):
+        suffix = '.bin'
+    return 'url-' + hashlib.sha256(url.encode('utf-8')).hexdigest()[:32] + suffix
+
+
+def recorded_asset_filename(url: str, stored_path: str | Path) -> str:
+    name = Path(str(stored_path).replace('\\', '/')).name
+    if name.startswith('url-') and name == asset_filename(url):
+        return name
+    return _filename_from_url(url)
 
 
 def _filename_from_url(url: str) -> str:

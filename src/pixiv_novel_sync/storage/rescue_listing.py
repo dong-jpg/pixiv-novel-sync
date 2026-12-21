@@ -8,10 +8,6 @@ class CatalogNotReadyError(RuntimeError):
     """Raised when the rescue catalog has not completed its first rebuild."""
 
 
-def _sqlite_casefold(value: Any) -> str:
-    return str(value or "").casefold()
-
-
 _CONTENT_KIND_LABELS = {
     "series": "系列",
     "series_chapter": "系列单章",
@@ -70,12 +66,6 @@ def list_rescues_snapshot(
         params.append(normalized_type)
     query = str(search or "").strip()
     if query:
-        db.conn.create_function(
-            "CASEFOLD",
-            1,
-            _sqlite_casefold,
-            deterministic=True,
-        )
         folded_query = query.casefold()
         where_clauses.append(
             "(INSTR(CASEFOLD(rc.title), ?) > 0 "

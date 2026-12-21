@@ -5,7 +5,7 @@ import hashlib
 from ...work_analysis.artifacts import report_claim_identity, validate_artifact
 from ...work_analysis.contracts import WorkAnalysisError
 from .common import (
-    assert_not_deleted, budget_from_row, dump, get_row, hex_id, integer, load, usage_summaries, usage_summary,
+    assert_not_deleted, budget_from_row, dump, get_row, hex_id, integer, load, stamp, usage_summaries, usage_summary,
 )
 
 
@@ -212,6 +212,21 @@ class WorkAnalysisQueriesMixin:
                 "start": evidence["start"], "end": evidence["end"],
                 "context_start": start, "context_text": text[start:end],
             }}
+
+    def has_analysis_work(self) -> bool:
+        from ..library_analysis import ACTIONABLE_HOLDS, DUE_POLICY
+
+        return bool(self.conn.execute(
+            f"""SELECT EXISTS(SELECT 1 FROM work_analysis_runs WHERE deleted_at IS NULL AND owner_token IS NOT NULL
+                           AND (lease_until IS NULL OR lease_until<=:now))
+                   OR EXISTS(SELECT 1 FROM work_analysis_runs WHERE deleted_at IS NULL AND status='queued')
+                   OR EXISTS(SELECT 1 FROM work_analysis_runs WHERE deleted_at IS NULL
+                           AND status='paused' AND reason='sync_yield')
+                   OR EXISTS(SELECT 1 FROM preference_summary_runs WHERE status IN ('queued','running'))
+                   OR EXISTS({DUE_POLICY})
+                   OR EXISTS(SELECT 1 FROM library_analysis_batches WHERE status IN ('queued','scanning','waiting'))
+                   OR EXISTS({ACTIONABLE_HOLDS})""", {"now": stamp()},
+        ).fetchone()[0])
 
     def queued_work_analysis_ids(self):
         return [row[0] for row in self.conn.execute(

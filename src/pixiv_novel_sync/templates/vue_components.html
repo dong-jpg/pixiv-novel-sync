@@ -271,7 +271,10 @@ function registerGlobalComponents(app) {
             fetch('/api/dashboard/auto-sync/status'),
           ]);
           if (statusRes.ok) { const d = await statusRes.json(); user.value = d.current_user; }
-          if (autoRes.ok) { const d = await autoRes.json(); autoSyncRunning.value = d.running; }
+          if (autoRes.ok) {
+            const d = await autoRes.json();
+            autoSyncRunning.value = d.enabled ?? d.running;
+          }
         } catch(e) {}
       });
       return { user, autoSyncRunning, ...logoutState };

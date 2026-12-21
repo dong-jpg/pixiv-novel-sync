@@ -151,6 +151,8 @@ class WorkAnalysisService:
         existing = self._read("lookup_work_analysis_idempotency", key, identity)
         if existing is not None:
             return existing
+        if not self.coordinator.admission_ready:
+            raise WorkAnalysisError("admission_unavailable", 503)
         preview, configuration = self._prepare(request)
         if preview["preview_fingerprint"] != request["preview_fingerprint"]:
             raise WorkAnalysisError("stale_preview", 409)

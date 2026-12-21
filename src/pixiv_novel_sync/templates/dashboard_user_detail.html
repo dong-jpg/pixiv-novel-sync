@@ -48,7 +48,7 @@
         <div class="flex flex-col sm:flex-row sm:items-end gap-4">
           <!-- Large avatar -->
           <div class="shrink-0">
-            <img v-if="user.avatar_url"
+            <img v-if="user.avatar_url" loading="lazy" decoding="async"
                  :src="'/proxy/image?url=' + encodeURIComponent(user.avatar_url)"
                  class="w-20 h-20 sm:w-24 sm:h-24 rounded-full border-4 border-white object-cover bg-white shadow-sm"
                  @error="user.avatar_url = ''" alt="">
@@ -155,7 +155,7 @@
              :href="detailHref('/dashboard/series/' + encodeURIComponent(item.series_id))" @click="rememberScroll"
              class="group flex gap-3 p-3 bg-white rounded-xl border border-gray-100 hover:border-brand-300 hover:shadow-md transition-all">
             <div class="w-[58px] h-[80px] flex-shrink-0 bg-gray-100 rounded-lg overflow-hidden">
-              <img v-if="item.cover_url"
+              <img v-if="item.cover_url" loading="lazy" decoding="async"
                    :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)"
                    class="w-full h-full object-cover"
                    @error="item.cover_url = ''" alt="">
@@ -179,7 +179,7 @@
              :href="detailHref('/dashboard/novels/' + encodeURIComponent(item.novel_id))" @click="rememberScroll"
              class="group flex gap-3 p-3 bg-white rounded-xl border border-gray-100 hover:border-brand-300 hover:shadow-md transition-all">
             <div class="w-[58px] h-[80px] flex-shrink-0 bg-gray-100 rounded-lg overflow-hidden">
-              <img v-if="item.cover_url"
+              <img v-if="item.cover_url" loading="lazy" decoding="async"
                    :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)"
                    class="w-full h-full object-cover"
                    @error="item.cover_url = ''" alt="">
@@ -311,22 +311,13 @@
         userError.value = '';
         try {
           const res = await fetch('/api/dashboard/users/' + encodeURIComponent(userId), { signal: controller.signal });
-          if (res.ok) {
-            const data = await res.json();
-            if (controller !== userAbort || controller.signal.aborted) return;
-            user.value = data;
-          } else if (res.status === 404) {
-            if (controller !== userAbort || controller.signal.aborted) return;
-            user.value = null;
-          } else {
-            if (controller !== userAbort || controller.signal.aborted) return;
-            user.value = null;
-            userError.value = '用户资料加载失败';
-          }
+          const data = await window.readJson(res);
+          if (controller !== userAbort || controller.signal.aborted) return;
+          user.value = data;
         } catch (e) {
           if (controller !== userAbort || controller.signal.aborted || e.name === 'AbortError') return;
           user.value = null;
-          userError.value = '网络错误，用户资料没有加载到';
+          if (e.status !== 404) userError.value = e.status ? e.message : '网络错误，用户资料没有加载到';
         } finally {
           if (controller === userAbort && !controller.signal.aborted) {
             loadingUser.value = false;
@@ -347,8 +338,7 @@
             category: category.value
           });
           const res = await fetch('/api/dashboard/users/' + encodeURIComponent(userId) + '/novels?' + params);
-          if (!res.ok) throw new Error('Failed to load items');
-          const data = await res.json();
+          const data = await window.readJson(res);
           if (request !== itemsRequest) return;
           items.value = data.items || [];
           totalItems.value = data.total || 0;
@@ -356,7 +346,7 @@
           totalPages.value = data.total_pages || 1;
         } catch (e) {
           if (request !== itemsRequest) return;
-          itemError.value = '加载失败，请检查网络连接或稍后重试。';
+          itemError.value = e.status ? e.message : '加载失败，请检查网络连接或稍后重试。';
           items.value = [];
         } finally {
           if (request === itemsRequest) {
@@ -381,15 +371,12 @@
         showToast('正在检查用户状态...');
         try {
           const res = await csrfFetch('/api/dashboard/users/' + encodeURIComponent(userId) + '/check', { method: 'POST' });
-          const data = await res.json();
-          if (data.ok) {
-            showToast('状态: ' + statusLabel(data.status));
-            await fetchUser();
-          } else {
-            showToast('检查失败: ' + (data.error || '未知错误'));
-          }
+          const data = await window.readJson(res);
+          if (!data.ok) throw new Error(window.errorText(data, res));
+          showToast('状态: ' + statusLabel(data.status));
+          await fetchUser();
         } catch (e) {
-          showToast('检查失败');
+          showToast('检查失败：' + e.message);
         } finally {
           checking.value = false;
         }
@@ -402,14 +389,11 @@
         showToast('开始同步...');
         try {
           const res = await csrfFetch('/api/dashboard/users/' + encodeURIComponent(userId) + '/sync', { method: 'POST' });
-          const data = await res.json();
-          if (data.ok) {
-            showToast('备份任务已启动，可在首页查看进度');
-          } else {
-            showToast('启动失败: ' + (data.error || '未知错误'));
-          }
+          const data = await window.readJson(res);
+          if (!data.ok) throw new Error(window.errorText(data, res));
+          showToast('备份任务已启动，可在首页查看进度');
         } catch (e) {
-          showToast('启动失败');
+          showToast('启动失败：' + e.message);
         } finally {
           syncing.value = false;
         }

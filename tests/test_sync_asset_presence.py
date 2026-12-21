@@ -87,9 +87,9 @@ class _BookmarkApi:
         return None
 
 
-def _cover(settings, novel_id: int = NOVEL_ID) -> Path:
-    (cover,) = settings.storage.public_dir.rglob(f"{novel_id}.jpg")
-    return cover
+def _cover(db: Database, novel_id: int = NOVEL_ID) -> Path:
+    url = _novel(novel_id).image_urls.large
+    return Path(db.get_recorded_asset_paths(novel_id)['cover', url])
 
 
 def test_bookmark_sync_redownloads_cover_deleted_from_disk(tmp_path: Path) -> None:
@@ -103,7 +103,7 @@ def test_bookmark_sync_redownloads_cover_deleted_from_disk(tmp_path: Path) -> No
         service.sync(1, ["public"])
         service.sync(1, ["public"])
         assert api.detail_calls == [NOVEL_ID]  # 第二轮已归档完整，直接跳过
-        cover = _cover(settings)
+        cover = _cover(db)
         cover.unlink()
 
         stats = service.sync(1, ["public"])
@@ -124,7 +124,7 @@ def test_forced_revisit_redownloads_empty_cover(tmp_path: Path) -> None:
     try:
         service = BookmarkNovelSyncService(_BookmarkApi([]), db, storage, settings)
         assert service._sync_novel(_novel(NOVEL_ID), "public", True, True, True, source_type="user_backup")["novels"] == 1
-        cover = _cover(settings)
+        cover = _cover(db)
         cover.write_bytes(b"")  # 掉电后留下的空文件
 
         counters = service._sync_novel(_novel(NOVEL_ID), "public", True, True, True, source_type="user_backup")
@@ -145,8 +145,8 @@ def test_cover_repair_visits_wait_between_requests(tmp_path: Path, monkeypatch) 
     try:
         service = BookmarkNovelSyncService(api, db, storage, settings)
         service.sync(1, ["public"])
-        _cover(settings, NOVEL_ID).unlink()
-        _cover(settings, NOVEL_ID + 1).unlink()
+        _cover(db, NOVEL_ID).unlink()
+        _cover(db, NOVEL_ID + 1).unlink()
         slept: list[float] = []
         monkeypatch.setattr(sync_engine.time, "sleep", slept.append)
         settings.sync.delay_seconds_between_items = 0.5

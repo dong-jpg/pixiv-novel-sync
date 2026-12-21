@@ -37,6 +37,29 @@ def _directory(root, relative):
     return target
 
 
+def archive_reference_conflicts(connection, roots, owners: dict[Path, int]) -> set[Path]:
+    """Find other novels referencing a candidate directory or any file inside it."""
+    if not owners:
+        return set()
+    conflicts = set()
+    depths = {len(path.parts) for path in owners}
+    records = connection.execute('''SELECT novel_id, restrict_value, archive_dir FROM novels
+                                    WHERE archive_dir IS NOT NULL AND archive_dir!=''
+                                    UNION ALL SELECT novel_id, NULL, local_path FROM assets''')
+    for novel_id, scope, stored in records:
+        if scope is not None:
+            stored = roots[scope] / stored.strip()
+        path = Path(os.path.abspath(stored))
+        for depth in depths:
+            if len(path.parts) < depth:
+                continue
+            directory = path if len(path.parts) == depth else path.parents[len(path.parts) - depth - 1]
+            owner = owners.get(directory)
+            if owner is not None and owner != novel_id:
+                conflicts.add(directory)
+    return conflicts
+
+
 def _relative(storage, row):
     stored = row["archive_dir"] or storage.relative_novel_dir(row["user_id"], row["author_name"], row["novel_id"], row["title"])
     path = Path(stored)

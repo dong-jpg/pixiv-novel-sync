@@ -44,28 +44,30 @@ def make_settings(tmp_path) -> Settings:
     )
 
 
-def test_save_sync_settings_allows_zero_following_novels_users_limit(tmp_path):
+def test_save_sync_settings_ignores_but_preserves_retired_yaml_fields(tmp_path):
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("sync:\n  auto_sync_following_novels_users_limit: 5\n", encoding="utf-8")
-
+    legacy = {"initial_manual_only": False, "auto_sync_following_novels_users_limit": 5}
+    config_path.write_text(yaml.safe_dump({"sync": legacy}), encoding="utf-8")
+    sync = load_settings(config_path).sync
+    assert sync.initial_manual_only is True
+    assert sync.auto_sync_following_novels_users_limit == 0
     saved = SettingsManager(str(config_path)).save_sync_settings(
-        {"auto_sync_following_novels_users_limit": 0}
+        {"initial_manual_only": True, "auto_sync_following_novels_users_limit": 0, "enabled": True}
     )
 
-    assert saved["auto_sync_following_novels_users_limit"] == 0
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert config["sync"]["auto_sync_following_novels_users_limit"] == 0
+    assert saved["enabled"] is True
+    assert not legacy.keys() & saved.keys()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["sync"]
+    assert {key: config[key] for key in legacy} == legacy
 
 
-def test_save_sync_settings_clamps_negative_following_novels_users_limit(tmp_path):
+def test_section_save_does_not_create_retired_yaml_fields(tmp_path):
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("sync:\n  auto_sync_following_novels_users_limit: 5\n", encoding="utf-8")
-
-    saved = SettingsManager(str(config_path)).save_sync_settings(
-        {"auto_sync_following_novels_users_limit": -3}
-    )
-
-    assert saved["auto_sync_following_novels_users_limit"] == 0
+    legacy = {"initial_manual_only": "false", "auto_sync_following_novels_users_limit": -3}
+    saved = SettingsManager(str(config_path)).save_sync_settings(legacy, section="sync")
+    assert not legacy.keys() & saved.keys()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["sync"]
+    assert not legacy.keys() & config.keys()
 
 
 def test_save_sync_settings_rejects_unknown_bookmark_restrict(tmp_path):

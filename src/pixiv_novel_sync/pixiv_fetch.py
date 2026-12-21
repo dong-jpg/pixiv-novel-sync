@@ -191,7 +191,14 @@ def _unavailable(error: Any) -> bool:
     if any(not isinstance(value, str) or len(value) > 16384 for value in fields):
         return False
     blob = " ".join(fields).lower()
-    return bool(fields[0].strip()) and not any(token in blob for token in _RATE_LIMIT_ERROR_TOKENS)
+    if response_is_rate_limited({"error": error}) or _auth_failed(error):
+        return False
+    return any(marker in blob for marker in (
+        "尚无此页", "尚無此頁", "已被删除", "已删除", "不存在", "作品已设为私密", "作品不可见",
+        "已刪除", "已被刪除", "削除され", "存在しない", "存在しません", "非公開にな",
+        "has been deleted", "was deleted", "does not exist", "doesn't exist", "no longer exists",
+        "this work is private", "this novel is private", "this work is not available",
+    ))
 
 
 def _auth_failed(error: Any) -> bool:

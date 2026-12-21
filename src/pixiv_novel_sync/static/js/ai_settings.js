@@ -71,6 +71,40 @@
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 1000000) throw new TypeError('Output tokens must be an integer from 1 to 1000000, or an explicit clear');
     return n;
   }
+  function poolRoute(rootPool, pools) {
+    const route = [];
+    const seen = new Set();
+    let pool = rootPool;
+    while (pool && route.length < 8) {
+      const identity = pool.id || `draft-${route.length}`;
+      if (seen.has(identity)) break;
+      seen.add(identity);
+      route.push(pool);
+      pool = pool.fallback_pool_id ? pools.find(item => item.id === pool.fallback_pool_id) : null;
+    }
+    return route;
+  }
+  function poolProviderSummary(rootPool, pools, getProviderName) {
+    const providers = new Set();
+    const names = [];
+    for (const pool of poolRoute(rootPool, pools)) {
+      for (const member of pool.members || []) {
+        if (providers.has(member.provider_id)) continue;
+        providers.add(member.provider_id);
+        names.push(getProviderName(member.provider_id));
+      }
+    }
+    return names.join('、');
+  }
+  function poolCandidateCount(rootPool, pools) {
+    const candidates = new Set();
+    for (const pool of poolRoute(rootPool, pools)) {
+      for (const member of pool.members || []) {
+        if (member.enabled !== false) candidates.add(`${member.provider_id}\u0000${member.model_key}`);
+      }
+    }
+    return candidates.size;
+  }
   function createDraftGuard({read, save, discard, confirm}) {
     let baseline = JSON.stringify(read()), pending = null;
     const isDirty = () => JSON.stringify(read()) !== baseline;
@@ -93,5 +127,6 @@
     return {isDirty, markSaved, leave};
   }
   return {optionKey, retainCurrent, filterOptions, readWorkspace, workspaceSearch,
-    touchedPatch, moveItem, initialModelSelection, parseNullableOutput, createDraftGuard};
+    touchedPatch, moveItem, initialModelSelection, parseNullableOutput, createDraftGuard,
+    poolRoute, poolProviderSummary, poolCandidateCount};
 });

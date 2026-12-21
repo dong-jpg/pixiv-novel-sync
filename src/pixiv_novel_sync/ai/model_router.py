@@ -36,7 +36,7 @@ from .route_snapshot import (
     CONTEXT_WINDOW_MIN as _CONTEXT_WINDOW_MIN, CandidateSnapshot, ModelCandidate, ModelRouteConflictError,
     ModelRouteError, agent_configuration_hash, calculate_snapshot_hash, candidate_snapshot_from_payload, canonical_hash,
 )
-from .providers import AIProvider, AIProviderError
+from .providers import AIProvider, AIProviderError, CandidateGuard
 
 logger = logging.getLogger(__name__)
 
@@ -1405,48 +1405,24 @@ class ModelRouter:
                         )
                     self._validate_invocation_request(request)
                     attempt_index = current_attempt
-                    candidate_retry_cutoff: float | None = None
+                    candidate_deadline = None
                     if remaining_candidates > 1:
                         timeout_budget = float(getattr(config, "timeout_seconds", 0) or 0)
                         if timeout_budget > 0:
-                            candidate_retry_cutoff = timeout_budget
+                            candidate_deadline = started_at + timeout_budget
                         if deadline is not None:
-                            remaining_route = deadline - started_at
-                            if remaining_route > 0:
-                                fair_share = remaining_route / remaining_candidates
-                                candidate_retry_cutoff = (
-                                    fair_share
-                                    if candidate_retry_cutoff is None
-                                    else min(candidate_retry_cutoff, fair_share)
-                                )
-                    attempt_request_count = 0
+                            fair_deadline = started_at + (deadline - started_at) / remaining_candidates
+                            candidate_deadline = min(candidate_deadline or deadline, fair_deadline)
+                    guard = CandidateGuard(lambda: self._request_cancelled(request), candidate_deadline)
 
                     def request_guard(
                         _attempt_index: int = attempt_index,
                         _candidate: ModelCandidate = candidate,
-                        _started_at: float = started_at,
-                        _retry_cutoff: float | None = candidate_retry_cutoff,
+                        _guard: CandidateGuard = guard,
                     ) -> int:
-                        nonlocal attempt_request_count
-                        if (
-                            _retry_cutoff is not None
-                            and attempt_request_count >= 1
-                            and not current_output_started
-                            and not self._request_cancelled(request)
-                        ):
-                            now = time.monotonic()
-                            if (
-                                (deadline is None or now < deadline)
-                                and (now - _started_at) >= _retry_cutoff
-                            ):
-                                raise AIProviderError(
-                                    f"候选模型在 {_retry_cutoff:g} 秒内未返回正文，切换下一个候选",
-                                    category="timeout",
-                                    scope="model",
-                                )
-                        ordinal = self._claim_network_request(request, _attempt_index, _candidate)
-                        attempt_request_count += 1
-                        return ordinal
+                        if _guard():
+                            raise AIProviderError("AI 请求已取消", category="cancelled", scope="model")
+                        return self._claim_network_request(request, _attempt_index, _candidate)
 
                     def on_usage(
                         ordinal: int, usage: Mapping[str, Any], *, _attempt_index: int = attempt_index,
@@ -1470,7 +1446,7 @@ class ModelRouter:
                             request.top_p,
                             request.max_tokens,
                             request_guard=request_guard,
-                            is_cancelled=lambda: self._request_cancelled(request),
+                            is_cancelled=guard,
                             on_usage=on_usage,
                             deadline=deadline,
                         )
@@ -1479,7 +1455,7 @@ class ModelRouter:
                     saw_done = False
                     finish_reason = "stop"
                     for chunk in current_iterator:
-                        if self._request_cancelled(request):
+                        if guard():
                             raise AIProviderError(
                                 "AI 请求已取消",
                                 category="cancelled",
@@ -1490,6 +1466,7 @@ class ModelRouter:
                             yield self._emit_progress(request, chunk)
                             continue
                         if chunk.type == "delta" and chunk.text:
+                            guard.deadline = None
                             if request.stage == "main" and not current_output_started:
                                 if not db.mark_ai_job_output_started(
                                     request.job_id,

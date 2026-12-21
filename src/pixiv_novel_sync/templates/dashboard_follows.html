@@ -71,7 +71,7 @@
         <div class="flex flex-col items-center text-center">
           <!-- Avatar -->
           <div class="mb-3">
-            <img v-if="item.avatar_url"
+            <img v-if="item.avatar_url" loading="lazy" decoding="async"
                  :src="'/proxy/image?url=' + encodeURIComponent(item.avatar_url)"
                  class="w-16 h-16 rounded-full object-cover border-2 border-gray-100 group-hover:border-brand-200 transition-colors"
                  @error="item.avatar_url = ''" alt="">
@@ -172,13 +172,7 @@
           const res = await fetch('/api/dashboard/users?' + params, {
             signal: controller.signal
           });
-          if (!res.ok) {
-            const failure = new Error('API request failed');
-            failure.status = res.status;
-            throw failure;
-          }
-
-          const data = await res.json();
+          const data = await window.readJson(res);
           if (controller !== fetchAbortController || controller.signal.aborted) return;
           items.value = data.items || [];
           totalItems.value = data.total || 0;
@@ -188,7 +182,7 @@
           if (controller === fetchAbortController && !controller.signal.aborted && err.name !== 'AbortError') {
             console.error(err);
             error.value = err.status === 409 ? '关注名单尚未完整同步，请先运行“关注用户”同步。'
-              : '加载失败，请检查网络连接或稍后重试。';
+              : err.status ? err.message : '加载失败，请检查网络连接或稍后重试。';
             items.value = [];
           }
         } finally {

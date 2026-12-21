@@ -12,8 +12,9 @@
     </button>
   </div>
 
-  <p v-if="!aiHealth" class="text-sm text-pixiv-gray">正在读取配置健康…</p>
-  <template v-else>
+  <p v-if="aiHealthError" role="alert" class="text-sm text-red-600">{{ aiHealthError }}</p>
+  <p v-else-if="!aiHealth" class="text-sm text-pixiv-gray">正在读取配置健康…</p>
+  <template v-if="aiHealth">
     <div class="text-sm text-gray-800">
       {{ aiHealth.totals.providers }} 个 Provider
       <span v-if="aiHealth.totals.providers_will_fail" class="text-red-600 font-semibold">

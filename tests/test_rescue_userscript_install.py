@@ -71,6 +71,8 @@ def test_readme_and_guide_link_to_the_installable_file() -> None:
     for relative in ("README.md", "docs/RESCUE_USER_GUIDE.md"):
         text = (ROOT / relative).read_text(encoding="utf-8")
         assert re.search(r"\[[^\]]+\]\(" + re.escape(INSTALL_URL) + r"\)", text), relative
+        assert text.index('先核对书库地址') < text.index(INSTALL_URL)
+        assert 'DEFAULT_API_ORIGIN' in text and '@connect' in text
         assert "?token=" not in text
 
 

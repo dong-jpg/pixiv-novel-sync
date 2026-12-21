@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from pixiv_novel_sync.cli import build_job_spec_from_args, build_parser, run_job_command
 from pixiv_novel_sync.jobs.models import JobSource, JobType
 
@@ -89,6 +91,20 @@ def test_run_job_command_returns_success_and_json_output(monkeypatch, capsys):
     assert output["status"] == "succeeded"
     assert output["stats"] == {"novels": 3}
     assert output["error"] is None
+
+
+@pytest.mark.parametrize(("stats", "expected"), [
+    ({"incomplete": True, "rotation_pending": True}, "succeeded"),
+    ({"failed_assets": 1, "rotation_pending": True}, "partial"),
+    ({"incomplete": True}, "partial"),
+    ({"truncated": True}, "partial"),
+    ({"aborted_reason": "rate_limited"}, "partial"),
+])
+def test_cli_distinguishes_expected_rotation_from_partial(monkeypatch, capsys, stats, expected):
+    monkeypatch.setattr("pixiv_novel_sync.cli.execute_task", lambda *args: stats)
+    result = run_job_command(build_parser().parse_args(["sync", "bookmark"]), object())
+    assert result == (0 if expected == "succeeded" else 1)
+    assert json.loads(capsys.readouterr().out)["status"] == expected
 
 
 def test_cli_runner_status_check_dispatches_to_status_service(monkeypatch, capsys):

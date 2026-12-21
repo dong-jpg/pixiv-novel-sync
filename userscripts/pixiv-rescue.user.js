@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv 小说私人备份救援阅读
 // @namespace    https://pixiv.dongboapp.com/
-// @version      0.14.0
+// @version      0.14.2
 // @description  在 Pixiv 小说/系列明细页及收藏/追更列表页识别失效内容，从私人备份读取并标记救援内容；「好P友新作」tab 改为「拯救系列」，追更列表空白框原位替换为备份卡片。
 // @author       dong-jpg
 // @license      MIT
@@ -40,7 +40,7 @@
     const custom = String(GM_getValue('pixivRescueOrigin', '') || '').trim();
     return (custom || DEFAULT_API_ORIGIN).replace(/\/$/, '');
   }
-  const SCRIPT_VERSION = '0.14.0';
+  const SCRIPT_VERSION = '0.14.2';
   // Pixiv 手机站正文容器的 gothic 字体栈（2026-10-23 实测 #novel-text-container
   // 的内联 font-family，Aa 设置默认值）。阅读层正文用同一套，排版才能逐字对齐。
   const PIXIV_GOTHIC_FONT = '"Avenir Next",Avenir,"Source Sans","Noto Sans",Roboto,Verdana,"Pingfang SC","Hiragino Sans GB","Lantinghei SC","Source Han Sans CN","Noto Sans CJK SC","Microsoft Yahei",DengXian,YuGothic,"Hiragino Kaku Gothic Pro",Meiryo,"Source Han Sans","Source Han Sans JP","Noto Sans CJK JP","Pingfang TC","Pingfang HK","Hiragino Sans CNS","Lantinghei TC","Source Han Sans TW","Source Han Sans HK","Noto Sans CJK TC","Microsoft JhengHei","Apple SD Gothic Neo","Source Han Sans K","Source Han Sans KR","Noto Sans CJK KR","Malgun Gothic",sans-serif';
@@ -248,23 +248,27 @@
   let lastNoticeKey = null;
   // Token 探测只做一次：没识别到失效卡片时用一次 lookup 判断 Token 配置，
   // 避免「卡片识别失败」与「脚本没运行」在用户眼里无法区分。
-  let tokenProbed = false;
+  let tokenProbed = '';
+  let lookupRetry = null;
   // 合并列表 DOM 变动的扫描定时器（见 handleListPage）
   let listScanTimer = null;
-  function showRescueNotice(kind) {
-    const messages = {
+  const NOTICE_MESSAGES = {
       missing_token: '救援脚本未设置 Token：点 Tampermonkey 菜单「设置或更新救援 Token」后刷新页面',
       unauthorized: '救援 Token 无效：请到网站设置页轮换 Token 后重新填写',
       network_error: '无法连接救援服务，救援标记暂不可用',
       network_timeout: '救援服务响应超时，救援标记暂不可用',
       server_error: '救援服务暂时出错，救援标记暂不可用',
+      invalid_response: '救援服务返回的数据不完整，稍后自动重试',
+      rate_limited: '救援服务请求较多，稍后自动重试',
       not_found: '这部作品在 Pixiv 上已无法查看，私人备份里也没有收录'
-    };
+  };
+
+  function showRescueNotice(kind) {
     if (lastNoticeKey === kind) return;
     if (document.querySelector('[data-pixiv-rescue-notice]')) return;
     lastNoticeKey = kind;
     addStyles();
-    const bar = element('div', 'pixiv-rescue-notice-bar', messages[kind] || '救援标记暂不可用');
+    const bar = element('div', 'pixiv-rescue-notice-bar', NOTICE_MESSAGES[kind] || '救援标记暂不可用');
     bar.setAttribute('data-pixiv-rescue-notice', '');
     const close = element('button', 'pixiv-rescue-button', '知道了');
     close.type = 'button';
@@ -373,6 +377,18 @@
     return 'request_failed';
   }
 
+  function validRescueData(path, data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    const records = (items, key) => Array.isArray(items) && items.every(item =>
+      item && Number.isSafeInteger(item[key]) && item[key] > 0);
+    const endpoint = path.split('?')[0];
+    if (endpoint.endsWith('/lookup')) return records(data.novels, 'novel_id') && records(data.series, 'series_id');
+    if (endpoint.endsWith('/chapters')) return records(data.items, 'novel_id');
+    if (endpoint.endsWith('/series')) return records(data.items, 'series_id');
+    if (endpoint.includes('/novels/')) return typeof data.text_raw === 'string';
+    return typeof data.title === 'string';
+  }
+
   function apiGet(path, timeoutMs) {
     const token = String(GM_getValue(TOKEN_KEY, '') || '').trim();
     const origin = apiOrigin();
@@ -398,17 +414,21 @@
           }
           let envelope;
           try {
-            envelope = JSON.parse(response.responseText || '{}');
+            envelope = JSON.parse(response.responseText);
           } catch (_error) {
             // 2xx 却不是完整 JSON：部分手机管理器会截断大应答（整本正文约 216 KB）
             reject(new Error('invalid_response'));
             return;
           }
-          if (envelope.ok === false) {
+          if (envelope && envelope.ok === false) {
             reject(new Error('request_failed'));
             return;
           }
-          resolve(envelope.data || {});
+          if (!envelope || envelope.ok !== true || !validRescueData(path, envelope.data)) {
+            reject(new Error('invalid_response'));
+            return;
+          }
+          resolve(envelope.data);
         },
         onerror: function () {
           reject(new Error('network_error'));
@@ -1296,34 +1316,30 @@
       section.append(p);
     });
   }
-  // 从 start 处的「[」起按括号深度找配对的「]」：标记可以嵌套
-  // （生产实测 [b:[i:[[jumpuri:… > …]]]]），配不上就当普通文字。
-  function findPixivClose(text, start) {
-    let depth = 0;
-    for (let i = start; i < text.length; i += 1) {
-      const ch = text.charAt(i);
-      if (ch === '[') depth += 1;
-      else if (ch === ']') {
-        depth -= 1;
-        if (depth === 0) return i;
-      }
+  function pixivBracketPairs(text) {
+    const stack = [];
+    const pairs = new Map();
+    for (let index = 0; index < text.length; index += 1) {
+      const current = text[index];
+      if (current === '[') stack.push(index);
+      else if (current === ']' && stack.length) pairs.set(stack.pop(), index);
     }
-    return -1;
+    return pairs;
   }
 
-  function matchPixivToken(text, start) {
+  function matchPixivToken(text, start, pairs) {
     const head = text.slice(start, start + 16);
     let m = /^\[jump:(\d+)\]/.exec(head);
     if (m) return { kind: 'jump', page: Number(m[1]), end: start + m[0].length };
     m = /^\[\[(rb|jumpuri|emphasismark):/.exec(head);
     if (m) {
-      const close = findPixivClose(text, start);
+      const close = pairs.get(start) ?? -1;
       if (close < 0 || text.charAt(close - 1) !== ']') return null;
       return { kind: m[1], body: text.slice(start + m[0].length, close - 1), end: close + 1 };
     }
     m = /^\[(b|i):/.exec(head);
     if (m) {
-      const close = findPixivClose(text, start);
+      const close = pairs.get(start) ?? -1;
       if (close < 0) return null;
       return { kind: m[1], body: text.slice(start + m[0].length, close), end: close + 1 };
     }
@@ -1331,6 +1347,11 @@
   }
 
   function renderPixivInline(parent, text, goToPage, depth) {
+    if (depth >= 8 || !text.includes('[')) {
+      if (text) parent.append(document.createTextNode(text));
+      return;
+    }
+    const pairs = pixivBracketPairs(text);
     let plain = '';
     let i = 0;
     const flush = function () {
@@ -1344,7 +1365,7 @@
         break;
       }
       plain += text.slice(i, open);
-      const token = depth < 8 ? matchPixivToken(text, open) : null;
+      const token = matchPixivToken(text, open, pairs);
       if (!token) {
         plain += '[';
         i = open + 1;
@@ -1423,11 +1444,11 @@
     image.alt = '正文插图';
     image.style.maxWidth = '100%';
     apiGetBlobUrl(path + (archived ? '?archive=1' : '')).then(function (url) {
-      if (!image.isConnected) { URL.revokeObjectURL(url); return; }
+      if (!readerRoot || !readerRoot.contains(image)) { URL.revokeObjectURL(url); return; }
       image.onload = image.onerror = function () { URL.revokeObjectURL(url); };
       image.src = url;
     }).catch(function () {
-      if (image.isConnected) image.replaceWith(renderMissingImage(kind, id));
+      if (readerRoot && readerRoot.contains(image)) image.replaceWith(renderMissingImage(kind, id));
     });
     return image;
   }
@@ -1841,7 +1862,7 @@
       img.loading = 'lazy';
       coverBox.append(img);
       // 每次进收藏页重复拉封面正是用户感知到的「等一会」之一：先读缓存
-      loadRescueCover(img, coverId, isNovel ? 'novel' : 'series', function () { img.remove(); });
+      lazyLoadCover(img, coverId, function () { img.remove(); }, isNovel ? 'novel' : 'series');
     }
 
     const body = element('div', 'pixiv-rescue-rescued-body');
@@ -1856,19 +1877,33 @@
     handledCardIdentities.set(card, (isNovel ? 'novel:' : 'series:') + (isNovel ? match.novel_id : (match.series_id || match.novel_id)));
   }
 
+  function lookupPaused(scope) {
+    return lookupRetry && lookupRetry.scope === scope && lookupRetry.until > Date.now();
+  }
+
+  function deferLookup(scope, error) {
+    if (scope !== cacheKeySuffix() || error.message === 'stale_credentials') return;
+    const kind = error.message;
+    const wait = kind === 'unauthorized' || kind === 'missing_token' ? Infinity
+      : kind === 'rate_limited' ? 60000 : 15000;
+    const previous = lookupRetry && lookupRetry.scope === scope ? lookupRetry.until : 0;
+    lookupRetry = { scope, until: Math.max(previous, Date.now() + wait) };
+    if (kind !== 'not_found' && Object.prototype.hasOwnProperty.call(NOTICE_MESSAGES, kind)) {
+      showRescueNotice(kind);
+    }
+  }
+
   function markBrokenCards(roots) {
+    const scope = cacheKeySuffix();
+    if (lookupPaused(scope)) return;
     const found = collectBrokenCards(roots);
     if (!found.length) {
       // 没识别到失效卡片 ≠ 一切正常：Token 缺失时旧版在这里静默 return，
       // 用户永远看不到配置提示。用一次轻量 lookup 探测 Token 状态（只发一次）。
-      if (!tokenProbed) {
-        tokenProbed = true;
+      if (tokenProbed !== scope) {
+        tokenProbed = scope;
         apiGet('/api/rescue/v1/lookup?novel_ids=1').catch(function (error) {
-          const kind = error && error.message;
-          if (kind === 'missing_token' || kind === 'unauthorized' ||
-              kind === 'network_error' || kind === 'network_timeout' || kind === 'server_error') {
-            showRescueNotice(kind);
-          }
+          if (error.message !== 'not_found') deferLookup(scope, error);
         });
       }
       return;
@@ -1889,6 +1924,7 @@
       }
     });
     if (!pendingEntries.length) return;
+    tokenProbed = scope;
     buildLookupBatches(pendingEntries).forEach(function (batch) {
       apiGet(buildLookupPath(batch.novelIds, batch.seriesIds)).then(function (data) {
         const novels = {};
@@ -1914,15 +1950,8 @@
           renderRescuedCard(entry.card, match, entry.type === 'series');
         });
       }).catch(function (error) {
-        // 失败撤销 pending 标记：下一轮扫描（3 秒后）会对这些卡片重试。
-        // A14-03 的根因是旧版在查询前就写永久标记且失败不撤销。
         batch.entries.forEach(clearPendingCard);
-        // 不再静默：Token 缺失/失效、网络故障给出可见提示（同种错误只提示一次）
-        const kind = error && error.message;
-        if (kind === 'missing_token' || kind === 'unauthorized' ||
-            kind === 'network_error' || kind === 'network_timeout' || kind === 'server_error') {
-          showRescueNotice(kind);
-        }
+        deferLookup(scope, error);
       });
     });
   }
@@ -2276,7 +2305,7 @@
       const img = element('img', 'pixiv-rescue-series-row-img');
       img.alt = '';
       cover.append(img, element('span', 'pixiv-rescue-mark', '拯救'));
-      loadRescueCover(img, item.series_id, 'series', plain);
+      lazyLoadCover(img, item.series_id, plain, 'series');
     } else {
       plain();
     }
@@ -2379,12 +2408,10 @@
   // 只有「novelSeries 里缺这个 ID」才算被删；仅限年龄、单篇、未发布等原因的空白框不填。
   const WATCH_PAGE_TTL_MS = 30 * 1000;
   const WATCH_MISS_TTL_MS = 10 * 60 * 1000;
-  const WATCH_RETRY_MS = 15 * 1000;
   const watchPageCache = new Map();
   const watchFreshItems = new Map();
   const watchMissing = new Map();
   const watchInFlight = new Set();
-  let watchRetryAt = 0;
 
   function rememberWatch(map, key, value, limit) {
     map.delete(key);
@@ -2524,9 +2551,9 @@
   }
 
   function lookupWatchSeries(ids) {
-    if (Date.now() < watchRetryAt) return;
     const now = Date.now();
     const scope = cacheKeySuffix();
+    if (lookupPaused(scope)) return;
     const cacheId = function (id) { return scope + ':' + id; };
     const pending = ids.filter(function (id) {
       return !watchInFlight.has(cacheId(id)) && !(watchMissing.has(cacheId(id)) && now - watchMissing.get(cacheId(id)) < WATCH_MISS_TTL_MS);
@@ -2546,13 +2573,7 @@
       fillWatchListBlanks();
     }, function (error) {
       pending.forEach(function (id) { watchInFlight.delete(cacheId(id)); });
-      if (scope !== cacheKeySuffix()) return;
-      watchRetryAt = Date.now() + WATCH_RETRY_MS;
-      const kind = error && error.message;
-      if (kind === 'missing_token' || kind === 'unauthorized' ||
-          kind === 'network_error' || kind === 'network_timeout' || kind === 'server_error') {
-        showRescueNotice(kind);
-      }
+      deferLookup(scope, error);
     });
   }
 
@@ -2593,18 +2614,27 @@
   // 新作页观察器：Vue 每次切路由都重建 tab 栏，在新节点插入的同一批变动里改名
   // （回调是微任务，赶在绘制之前，原文案不会闪一下）；拯救系列页的原生内容出现或重渲染时
   // 也由它接管。观察 document 而不是 documentElement：document-start 时 <html> 可能还没有
+  let feedFrame = null;
   function installFeedObserver() {
     if (window.__pixivRescueFeedObserver) return;
-    const observer = new MutationObserver(function () {
-      if (!isFeedPage()) return;
-      relabelRescueTab();
-      ensureRescueFeed();
+    const observer = new MutationObserver(function (records) {
+      if (!isFeedPage() || document.hidden) return;
+      if (records.some(record => record.target.closest?.('.v-nav-tabs') ||
+          Array.from(record.addedNodes).some(node => node.nodeType === 1 &&
+            (node.matches('.v-nav-tabs') || node.querySelector('.v-nav-tabs'))))) relabelRescueTab();
+      if (!isRescueFeedPage() || feedFrame !== null) return;
+      feedFrame = window.requestAnimationFrame(function () {
+        feedFrame = null;
+        if (isRescueFeedPage() && !document.hidden) ensureRescueFeed();
+      });
     });
     observer.observe(document, { childList: true, subtree: true });
     window.__pixivRescueFeedObserver = observer;
   }
 
   function removeFeedObserver() {
+    if (feedFrame !== null) window.cancelAnimationFrame(feedFrame);
+    feedFrame = null;
     if (!window.__pixivRescueFeedObserver) return;
     window.__pixivRescueFeedObserver.disconnect();
     window.__pixivRescueFeedObserver = null;
@@ -2662,7 +2692,7 @@
     }
     const info = element('div', 'pixiv-rescue-chapter-info');
     info.append(element('div', 'pixiv-rescue-chapter-title',
-      (chapter.chapter_number ? '#' + chapter.chapter_number + ' ' : '') + (chapter.title || '未命名章节')));
+      (chapter.historical ? '历史章节 · ' : '') + (chapter.chapter_number ? '#' + chapter.chapter_number + ' ' : '') + (chapter.title || '未命名章节')));
     // 标签与统计行右侧留 40px 给收藏心形（实测 .tag-container 右内边距 40px），换行位置才与 Pixiv 一致
     const detail = element('div', 'pixiv-rescue-chapter-detail');
     const tags = renderTagLine('pixiv-rescue-chapter-tags', chapter, false);
@@ -2719,6 +2749,7 @@
   // 阅读层里挂进 readerRoot；列表页（拯救系列 tab、追更列表）挂到 body，遮罩换成页面级层叠
   function openInfoSheet(host, options) {
     if (!host) return;
+    const opener = document.activeElement;
     const backdrop = element('div', 'pixiv-rescue-sheet-backdrop');
     if (options.pageLevel) backdrop.classList.add('pixiv-rescue-sheet-backdrop--page');
     backdrop.setAttribute(ROOT_ATTRIBUTE, 'sheet');
@@ -2738,7 +2769,16 @@
     action.href = options.href;
     sheet.append(action);
     backdrop.append(sheet);
-    const dismiss = function () { backdrop.remove(); };
+    const dismiss = function () {
+      backdrop.remove();
+      if (opener && opener.isConnected && opener.focus) opener.focus({ preventScroll: true });
+    };
+    backdrop.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    });
     close.addEventListener('click', dismiss);
     backdrop.addEventListener('click', function (event) { if (event.target === backdrop) dismiss(); });
     host.append(backdrop);
@@ -2763,9 +2803,9 @@
 
   // 封面滚到附近才取：76 话的系列不在打开时一口气拉 76 张图
   let coverObserver = null;
-  function lazyLoadCover(img, novelId, onFail) {
+  function lazyLoadCover(img, novelId, onFail, coverType = 'novel') {
     const load = function () {
-      loadRescueCover(img, novelId, 'novel', onFail);
+      loadRescueCover(img, novelId, coverType, onFail);
     };
     if (typeof IntersectionObserver !== 'function') {
       load();
@@ -2945,21 +2985,23 @@
   function consumeRescueIntent(expectedType, expectedId) {
     // URL 标记参数是跨整页导航最可靠的信号：sessionStorage 在部分浏览器
     // 的跨页跳转/隐私模式下会丢，URL 参数不会。
+    let explicit = false;
     try {
       const params = new URLSearchParams(window.location.search);
-      if (params.get('pixiv_rescue') === '1') return true;
+      explicit = params.get('pixiv_rescue') === '1';
     } catch (_error) { /* ignore */ }
     try {
       const raw = sessionStorage.getItem('pixivRescueIntent');
-      if (!raw) return false;
+      if (!raw) return explicit;
       const intent = JSON.parse(raw);
-      if (!intent || intent.type !== expectedType) return false;
-      if (String(intent.id) !== String(expectedId)) return false;
-      if (Date.now() - Number(intent.at || 0) > 30000) return false;
-      return true;
+      if (!intent || intent.type !== expectedType || String(intent.id) !== String(expectedId)) return explicit;
+      const age = Date.now() - intent.at;
+      explicit = explicit || (Number.isFinite(intent.at) && age >= 0 && age <= 30000);
+      sessionStorage.removeItem('pixivRescueIntent');
     } catch (_error) {
-      return false;
+      return explicit;
     }
+    return explicit;
   }
 
   // 正文页/系列页共用的救援流程。是否打开阅读层只看两个确定性信号：

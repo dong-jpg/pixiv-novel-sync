@@ -128,7 +128,6 @@ def test_series_next_page_error_counts_as_truncated(tmp_path, monkeypatch) -> No
     db.init_schema()
     _seed_subscribed_series(db, 1, start=11471205)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     api = _Api()
     service = BookmarkNovelSyncService(api, db, _Storage(), settings)
 
@@ -171,7 +170,6 @@ def test_expired_web_cookie_falls_back_to_db_but_is_not_green(tmp_path, monkeypa
     db.init_schema()
     _seed_subscribed_series(db, 1)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     service = BookmarkNovelSyncService(_OneChapterSeriesApi(), db, _Storage(), settings)
 
     try:
@@ -192,7 +190,6 @@ def test_without_web_cookie_the_db_fallback_stays_green(tmp_path, monkeypatch) -
     db.init_schema()
     _seed_subscribed_series(db, 1)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     service = BookmarkNovelSyncService(_OneChapterSeriesApi(), db, _Storage(), settings)
 
     try:

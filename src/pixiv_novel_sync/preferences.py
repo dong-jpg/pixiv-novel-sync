@@ -225,6 +225,7 @@ class PreferenceAnalyzer:
         broad_source = secondary_tags or keyword_pool
         broad_queries = broad_source[:8]
         experimental_queries = [f"{a} {b}" for a, b in zip(primary_tags[:6], top_keywords[:6]) if a != b]
+        muted_tags = self._muted_tags()
         return {
             "version": 1,
             "summary": self._summary(stats, primary_tags, top_keywords),
@@ -235,13 +236,15 @@ class PreferenceAnalyzer:
                 "scenes_or_situations": caption_keywords[:10],
             },
             "negative_preferences": {
-                "excluded_tags": self._muted_tags(),
+                "excluded_tags": muted_tags,
+                "mute_derived_tags": list(muted_tags),
                 "excluded_keywords": [],
                 "avoid_themes": [],
             },
             "search_strategy": {
                 "primary_tags": primary_tags,
                 "secondary_tags": secondary_tags,
+                "refined_queries": top_keywords[:12] if stats.get("refined_keywords") else [],
                 "broad_queries": broad_queries,
                 "precise_queries": precise_queries[:12],
                 "experimental_queries": experimental_queries[:12],
@@ -301,7 +304,7 @@ class PreferenceAnalyzer:
         text = text.lower()
         tokens: list[str] = []
         for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text):
-            if len(seg) <= 8:
+            if 2 < len(seg) <= 8:
                 tokens.append(seg)
             for i in range(len(seg) - 1):
                 tokens.append(seg[i:i + 2])

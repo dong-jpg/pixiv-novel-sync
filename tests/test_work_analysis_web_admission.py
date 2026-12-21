@@ -7,7 +7,9 @@ import pytest
 
 import pixiv_novel_sync.webapp as webapp_module
 from pixiv_novel_sync.jobs.models import JobStatus, JobType
+from pixiv_novel_sync.preference_learning.profiles import PreferenceLearningService
 from pixiv_novel_sync.storage_db import Database
+from work_analysis_api_helpers import request_payload
 from work_analysis_runtime_helpers import make_runtime_environment
 
 
@@ -33,9 +35,12 @@ def web_work(tmp_path, monkeypatch, request):
     monkeypatch.setattr("pixiv_novel_sync.web.managers.SCHEDULER_PREEMPT_POLL_SECONDS", 0.01)
     monkeypatch.setattr(webapp_module, "execute_task", lambda task, settings, context: {"synthetic_sync": 1})
     fail_startup = getattr(request, "param", None) == "startup_failure"
+    fail_learning = getattr(request, "param", None) == "learning_failure"
     recovery_attempts = []
-    if fail_startup:
-        original_recovery = Database.fail_stale_task_logs
+    if fail_startup or fail_learning:
+        target = Database if fail_startup else PreferenceLearningService
+        method = "fail_stale_task_logs" if fail_startup else "startup_recover"
+        original_recovery = getattr(target, method)
 
         def fail_once(self):
             recovery_attempts.append(True)
@@ -43,7 +48,7 @@ def web_work(tmp_path, monkeypatch, request):
                 raise OSError("synthetic startup recovery failure")
             return original_recovery(self)
 
-        monkeypatch.setattr(Database, "fail_stale_task_logs", fail_once)
+        monkeypatch.setattr(target, method, fail_once)
     app = webapp_module.create_app(str(config_path), str(env_path), start_scheduler=False)
     coordinator = app.extensions["work_analysis_coordinator"]
     app.extensions["pixiv_novel_sync.work_ai_factory"] = lambda: env.service
@@ -51,6 +56,8 @@ def web_work(tmp_path, monkeypatch, request):
     if fail_startup:
         assert recovery_attempts == [True] and coordinator._recovered is False
         assert interrupted["status"] == "queued"
+    elif fail_learning:
+        assert recovery_attempts == [True] and coordinator.admission_ready
     else:
         env.db.resume_work_analysis(env.run_id, interrupted["version"])
     try:
@@ -134,6 +141,55 @@ def test_generic_http_cancel_works_after_work_startup_recovery_failure(web_work,
     assert coordinator._recovered is False
     assert env.db.get_work_analysis(env.run_id) == before
     assert env.provider.sent_units == []
+
+
+@pytest.mark.parametrize("web_work", ["startup_failure"], indirect=True)
+def test_work_recovery_retries_on_idle_tick_without_resetting_current_logs(web_work):
+    app, env = web_work
+    coordinator = app.extensions["work_analysis_coordinator"]
+    manager = app.config["job_manager"]
+    log_id = env.db.create_task_log("bookmark", "new sync")
+    payload = {**request_payload(env.agent_id), "idempotency_key": "f" * 32, "preview_fingerprint": "e" * 64}
+    response = app.test_client().post("/api/dashboard/work-analyses", json=payload)
+    assert response.status_code == 503 and response.get_json()["code"] == "admission_unavailable"
+    assert manager.acquire_run_slot()
+    try:
+        assert coordinator.wake("scheduler_tick") is False
+        assert not coordinator.admission_ready
+    finally:
+        manager.release_run_slot()
+    assert not coordinator.admission_ready
+    with env.db.transaction():
+        assert coordinator.wake("scheduler_tick") is False
+        assert not coordinator.admission_ready
+    assert coordinator.wake("scheduler_tick") is False
+    assert coordinator.admission_ready
+    assert env.db.get_work_analysis(env.run_id)["reason"] == "process_interrupted"
+    assert env.db.conn.execute("SELECT status FROM task_logs WHERE id=?", (log_id,)).fetchone()[0] == "running"
+    assert manager.latest_job() is None and env.provider.sent_units == []
+
+
+@pytest.mark.parametrize("web_work", ["learning_failure"], indirect=True)
+def test_learning_recovery_retries_without_pending_work_and_only_while_idle(web_work, monkeypatch):
+    app, env = web_work
+    scheduler = app.config["auto_sync_scheduler"]
+    admission = scheduler.preference_learning_admission
+    coordinator = app.extensions["work_analysis_coordinator"]
+    manager = app.config["job_manager"]
+    assert not admission.ready and not env.db.has_analysis_work()
+    assert manager.acquire_run_slot()
+    try:
+        assert coordinator.wake("scheduler_tick") is False
+        assert not admission.ready
+    finally:
+        manager.release_run_slot()
+    assert not admission.ready
+    assert coordinator.wake("scheduler_tick") is False
+    assert admission.ready
+    monkeypatch.setattr(admission.service, "startup_recover", lambda: pytest.fail("already recovered"))
+    monkeypatch.setattr(admission, "tick", lambda: pytest.fail("idle probe must skip discovery"))
+    assert coordinator.wake("scheduler_tick") is False
+    assert manager.latest_job() is None and env.provider.sent_units == []
 
 
 def test_manual_p1_enters_existing_manager_while_work_is_draining(web_work):

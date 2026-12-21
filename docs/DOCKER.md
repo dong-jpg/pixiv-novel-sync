@@ -10,6 +10,10 @@
 - 容器内 `/app/config` 保存 `config.yaml` 和 `.env`，`/app/data` 保存数据库、正文、封面及分析产物。Compose 默认对应项目的 `./config` 和 `./data`，可以在 NAS 容器管理器中改为专用目录。
 - 必须挂载整个配置目录并允许写入。设置、Token 和会话密钥通过临时文件及原子替换保存，不能只挂载单个 `.env` / YAML 文件，也不能挂载为只读。
 
+构建和运行阶段默认均使用 `python:3.12-slim-bookworm`。需要固定基础镜像时，在 Compose 项目根目录的 `.env` 中设置 `PYTHON_IMAGE`，值为已验证支持目标架构的 Debian Python 镜像完整引用（含 `@sha256:` 摘要）。版本标签可能变化；固定基础镜像也不会自动锁定 Python 依赖。不要将此变量写到应用的 `config/.env`。
+
+镜像分两个阶段构建，运行阶段只复制安装产物，不再保留 `/build/src`。构建时检查 Web 模块能否导入、SQLite 能否创建 FTS5 表和读取 `json_each`，并打印 SQLite 版本。可在目标 NAS 构建后用 `docker compose run --rm --no-deps --entrypoint python pixiv-novel-sync -c 'import sqlite3; print(sqlite3.sqlite_version)'` 核对版本。当前书库没有要求 SQLite 3.43 的迁移，不要据此切换 FTS 表格式。
+
 ## 首次启动
 
 在包含 `Dockerfile` 和 `compose.yaml` 的项目目录操作。以下复制仅用于新安装，迁移已有书库时按后面的迁移步骤保留原文件：
@@ -59,7 +63,7 @@ Docker 健康检查访问容器内 `/api/health`，只证明 Web 服务有响应
 
 容器的 `127.0.0.1` 指向容器自身。NAS 上的代理应填写它实际可达的局域网地址和端口；同一 Docker 网络里的代理可填写服务名。模型 Provider 如使用内网地址，也要调整原来的 localhost URL，并按需设置 `PIXIV_AI_ALLOW_PRIVATE_HOSTS=1`。
 
-默认镜像支持手动粘贴 Token / Cookie、同步、阅读、EPUB 和 AI。只有 Playwright 自动登录、自动刷新 Web Cookie 需要额外 Chromium。需要时在 Compose 根目录 `.env` 增加 `INSTALL_BROWSER=true` 后重新构建：
+默认镜像支持手动粘贴 Token / Cookie、同步、阅读、EPUB 和 AI，不安装 Playwright 或 Chromium。只有自动登录、自动刷新 Web Cookie 需要浏览器。需要时在 Compose 根目录 `.env` 增加 `INSTALL_BROWSER=true`，重新构建时会安装 `.[browser]`、Chromium 和系统依赖：
 
 ```sh
 docker compose build --pull pixiv-novel-sync

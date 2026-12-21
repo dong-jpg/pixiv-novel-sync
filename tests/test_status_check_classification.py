@@ -533,7 +533,7 @@ def test_status_check_without_limit_returns_all_novels(db: Database) -> None:
     for novel_id in (601, 602, 603):
         _insert_novel(db, novel_id)
 
-    assert sorted(db.get_novel_ids_for_status_check()) == sorted(db.get_all_novel_ids())
+    assert sorted(db.get_novel_ids_for_status_check()) == [601, 602, 603]
     assert db.get_novel_ids_for_status_check(limit=0) == db.get_novel_ids_for_status_check()
 
 
@@ -678,6 +678,15 @@ def test_process_status_items_logs_rate_limit_warning(caplog: pytest.LogCaptureF
 # --------------------------------------------------------------------------
 # 连续 deleted 熔断（关键词兜底：限流可能伪装成「尚无此页」）
 # --------------------------------------------------------------------------
+
+
+def test_suspicious_streak_does_not_commit_new_deletions(monkeypatch):
+    recorded = RecordingDb()
+    monkeypatch.setattr(__name__ + ".RecordingDb", lambda: recorded)
+    stats = _run_items(["deleted", "normal"] + ["deleted"] * services.MAX_CONSECUTIVE_MISSING)
+    assert stats["unconfirmed_missing"] == services.MAX_CONSECUTIVE_MISSING
+    assert [item for item, status in recorded.upserts if status == "deleted"] == [0]
+    assert sum(status == "unknown" for _, status in recorded.upserts) == services.MAX_CONSECUTIVE_MISSING
 
 
 def test_process_status_items_aborts_after_consecutive_deleted() -> None:

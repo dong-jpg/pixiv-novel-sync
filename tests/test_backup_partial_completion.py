@@ -12,6 +12,7 @@ from pixiv_novel_sync.jobs.runner import JobRunner
 from pixiv_novel_sync.jobs.tasks import execute_task
 from pixiv_novel_sync.settings import PixivSettings, Settings, StorageSettings, SyncSettings
 from pixiv_novel_sync.storage_db import Database
+from pixiv_novel_sync.sync.author_history import AuthorHistoryCursor
 from pixiv_novel_sync.sync_engine import BookmarkNovelSyncService, SyncAuthFailed
 from pixiv_novel_sync.sync.following_snapshot import save_following_snapshot
 from pixiv_novel_sync.webapp import _task_log_status_for_stats
@@ -91,6 +92,34 @@ def run_backup(case, entry):
     if entry == "direct":
         return services.run_user_backup_task(case.settings, 1, **kwargs)
     return quick_sync.run_scheduled_user_backup(case.settings, **kwargs)
+
+
+def test_author_cursor_rejects_invalid_pages_without_advancing(backup_case):
+    db = Database(backup_case.settings.storage.db_path)
+    try:
+        cursor = AuthorHistoryCursor(db, 99, 1)
+        cursor.advance(0, [1], 30)
+        saved = db.get_watermark("user_backup_page", "99:1")
+        for offset, ids, next_offset in [(0, [2], None), (30, [2, 2], None), (30, [False], None), (30, [], 60)]:
+            with pytest.raises(ValueError, match="invalid author page"):
+                cursor.advance(offset, ids, next_offset)
+            assert cursor.offset == 30 and cursor.digest == saved["pass_digest"]
+            assert not cursor.enumerated
+            assert db.get_watermark("user_backup_page", "99:1") == saved
+    finally:
+        db.close()
+
+
+def test_author_cursor_mismatch_stops_before_processing_page(backup_case, monkeypatch):
+    def mismatched_cursor(db, owner, author):
+        cursor = AuthorHistoryCursor(db, owner, author)
+        cursor.offset = 30
+        return cursor
+
+    monkeypatch.setattr(services, "AuthorHistoryCursor", mismatched_cursor)
+    result = services.run_user_backup_task(backup_case.settings, 1, scheduled_owner=99)
+    assert result["aborted_reason"] == "upstream_error_page"
+    assert not result["history_enumerated"] and not backup_case.visited
 
 
 def test_scheduled_backup_resumes_third_page_and_retries_failed_page(backup_case, monkeypatch):

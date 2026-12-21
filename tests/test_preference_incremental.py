@@ -1,5 +1,8 @@
 """增量偏好分析累加器测试。"""
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from pixiv_novel_sync.models import NovelRecord, NovelTextRecord, SourceRecord, UserRecord
 from pixiv_novel_sync.preferences import PreferenceAnalyzer
@@ -33,6 +36,31 @@ def _add_novel(db: Database, novel_id: int, user_id: int, tags: str, body_unit: 
         text_hash=f"t{novel_id}",
     ))
     db.upsert_source(SourceRecord(novel_id=novel_id, source_type="bookmark", source_key="public"))
+
+
+def test_concurrent_profile_edit_during_keyword_cleaning_survives(tmp_path, monkeypatch):
+    from pixiv_novel_sync.ai.service import AIWritingService
+    from pixiv_novel_sync.jobs.tasks import execute_task
+
+    db_path = tmp_path / "prefs.db"
+    settings = SimpleNamespace(storage=SimpleNamespace(db_path=db_path), sync=SimpleNamespace())
+    with Database(db_path) as db:
+        db.init_schema()
+        db.upsert_user(UserRecord(user_id=1, name="作者A", account="a", raw_json="{}"))
+        _add_novel(db, 1, 1, '["冒险"]', "温柔的冒险故事")
+        profile_id = db.create_preference_profile({"name": "默认", "profile": {}, "is_default": True})
+
+        def edit_profile(*args, **kwargs):
+            db.update_preference_profile(profile_id, {"name": "个人偏好"})
+            return {"keywords": ["冒险"]}
+
+        monkeypatch.setattr(AIWritingService, "keyword_clean_signature", lambda self: "config")
+        monkeypatch.setattr(AIWritingService, "clean_keywords", edit_profile)
+        with pytest.raises(ValueError, match="默认画像在分析期间已变化"):
+            execute_task("preference_analyze", settings)
+        saved = db.get_default_preference_profile()
+        assert saved["name"] == "个人偏好"
+        assert saved["profile"] == {}
 
 
 def test_incremental_accumulation_and_skip(tmp_path: Path):

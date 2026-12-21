@@ -140,9 +140,6 @@ class FakeDatabase:
     def get_known_suspended_user_ids(self) -> set[int]:
         return set(self.known_suspended_user_ids)
 
-    def get_all_novel_ids(self) -> list[int]:
-        return list(self.novel_ids)
-
     def get_novel_ids_for_status_check(self, limit: int | None = None) -> list[int]:
         self.status_batch_calls.append(limit)
         ids = list(self.novel_ids)
@@ -201,6 +198,8 @@ class FakeBookmarkNovelSyncService:
         write_raw_text: bool,
         source_type: str,
         source_key: str | None = None,
+        *,
+        refresh_body: bool = False,
     ) -> dict[str, int]:
         call = {
             "novel_id": int(novel.id),
@@ -409,8 +408,8 @@ def test_novel_status_task_checks_one_batch_per_round(settings, service_env, mon
     assert any("待轮转检查" in message for _level, message in reporter.logs)
 
 
-def test_novel_status_task_batch_size_comes_from_settings(settings, service_env, monkeypatch):
-    settings.sync.novel_status_batch_size = 1
+def test_novel_status_task_honors_batch_limit(settings, service_env, monkeypatch):
+    monkeypatch.setattr(services, 'NOVEL_STATUS_BATCH_SIZE', 1)
     monkeypatch.setattr(services, "_check_novel_status", lambda api, novel_id: "normal")
 
     result = services.run_novel_status_task(settings)

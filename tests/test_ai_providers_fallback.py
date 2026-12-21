@@ -152,7 +152,7 @@ def test_openai_stream_fallback_uses_single_non_stream_attempt(monkeypatch):
         return FakeResponse(200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
 
     monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
-    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
 
     provider = OpenAICompatibleProvider(make_config("openai_compatible"))
     chunks = list(provider.stream_generate(
@@ -210,7 +210,7 @@ def test_anthropic_stream_fallback_uses_single_non_stream_attempt(monkeypatch):
         return FakeResponse(200, {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
 
     monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
-    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
 
     provider = AnthropicProvider(make_config("anthropic"))
     chunks = list(provider.stream_generate(
@@ -335,7 +335,7 @@ def test_openai_non_stream_reresolves_every_attempt(monkeypatch):
 
     monkeypatch.setattr("pixiv_novel_sync.ai.providers.socket.getaddrinfo", resolve_public)
     monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
-    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
 
     config = make_config("openai_compatible", max_retries=1)
     config.stream_enabled = False
@@ -446,7 +446,7 @@ def test_anthropic_non_stream_default_respects_config_max_retries(monkeypatch):
         return FakeResponse(503, text="unavailable")
 
     monkeypatch.setattr("pixiv_novel_sync.ai.providers.requests.sessions.Session.post", fake_post)
-    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
 
     config = dataclasses.replace(make_config("anthropic", max_retries=0), stream_enabled=False)
     provider = AnthropicProvider(config)

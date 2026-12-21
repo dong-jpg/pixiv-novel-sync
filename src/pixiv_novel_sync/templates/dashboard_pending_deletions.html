@@ -10,7 +10,7 @@
   <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
     <div>
       <h1 class="text-2xl font-bold text-gray-900 mb-1">待确认删除</h1>
-      <p class="text-sm text-pixiv-gray">检测到以下内容已从收藏/追更列表中移除，请确认是否删除本地归档。</p>
+      <p class="text-sm text-pixiv-gray">确认移除会保留仍有其他来源的作品。选择恢复并保留后，同一次取消不会再次提示。</p>
     </div>
     <button @click="triggerDetection" :disabled="detecting" class="inline-flex items-center gap-2 px-4 py-2 bg-brand-500 text-white hover:bg-brand-600 rounded-lg text-sm font-medium transition-colors shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-2 disabled:opacity-50 flex-shrink-0">
       <svg v-if="detecting" class="animate-spin h-4 w-4" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
@@ -70,7 +70,7 @@
         <article v-for="item in items" :key="item.id" class="bg-white border border-gray-100 rounded-xl p-4 flex gap-4 hover:border-gray-200 hover:shadow-sm transition-all">
           <!-- Cover -->
           <div class="flex-shrink-0">
-            <img v-if="item.cover_url" :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)" class="w-20 h-28 sm:w-24 sm:h-32 object-cover rounded-md border border-gray-100 bg-gray-50" @error="item.cover_url = ''" alt="">
+            <img v-if="item.cover_url" loading="lazy" decoding="async" :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)" class="w-20 h-28 sm:w-24 sm:h-32 object-cover rounded-md border border-gray-100 bg-gray-50" @error="item.cover_url = ''" alt="">
             <div v-else class="w-20 h-28 sm:w-24 sm:h-32 rounded-md bg-gray-50 border border-gray-100 flex items-center justify-center text-pixiv-gray font-medium text-xs p-2 text-center">
               {{ (item.title || '').substring(0, 4) }}
             </div>
@@ -126,6 +126,7 @@
       const loadError = ref('');
       const busyId = ref(0);
       let detectionTimer = null;
+      let disposed = false;
       let pendingRequestId = 0;
 
       const tabOptions = [
@@ -156,11 +157,8 @@
 
         try {
           const resp = await fetch(url);
-          const data = await resp.json().catch(() => null);
+          const data = await window.readJson(resp);
           if (requestId !== pendingRequestId) return;
-          if (!resp.ok || (data && data.ok === false)) {
-            throw new Error(window.errorText(data, resp));
-          }
           if (!data || !Array.isArray(data.items)) {
             throw new Error('待确认列表响应格式错误');
           }
@@ -185,10 +183,13 @@
         const size = item.text_length ? `约 ${item.text_length} 字` : '';
         const chapters = item.item_type === 'series' && item.total_novels ? `${item.total_novels} 章` : '';
         const extra = [chapters, size].filter(Boolean).join('，');
-        if (!confirm(`确认移除「${item.title || '这项'}」？${extra ? extra + '。' : ''}会连同其它来源一起删掉本地文件，此操作不可撤销。`)) return;
+        const impact = item.remove_count == null ? '仍有其他来源的作品会保留。' : `保留 ${item.protected_count} 篇，删除 ${item.remove_count} 篇本地归档。`;
+        if (!confirm(`确认移除「${item.title || '这项'}」？${extra ? extra + '。' : ''}${impact}删除后无法撤销。`)) return;
         busyId.value = item.id;
         try {
-          const resp = await csrfFetch('/api/dashboard/pending-deletions/' + item.id + '/confirm', { method: 'POST' });
+          const revision = item.impact_revision ? `&impact_revision=${encodeURIComponent(item.impact_revision)}` : '';
+          const expected = item.remove_count == null ? '' : `?remove_count=${item.remove_count}${revision}`;
+          const resp = await csrfFetch('/api/dashboard/pending-deletions/' + item.id + '/confirm' + expected, { method: 'POST' });
           if (resp.ok) {
             loadPending(currentPage.value);
           } else {
@@ -214,18 +215,14 @@
       };
 
       const triggerDetection = async () => {
+        if (disposed || detecting.value) return;
         detecting.value = true;
         try {
           const resp = await csrfFetch('/api/dashboard/pending-deletions/detect', { method: 'POST' });
-          const data = await resp.json();
-          if (resp.ok) {
-            pollDetectionStatus(data.job ? data.job.job_id : null);
-          } else {
-            window.toast('启动检测失败：' + errorText(data, resp));
-            detecting.value = false;
-          }
+          const data = await window.readJson(resp);
+          if (!disposed) pollDetectionStatus(data.job?.job_id);
         } catch (e) {
-          window.toast('请求失败');
+          if (!disposed) window.toast('启动检测失败：' + e.message);
           detecting.value = false;
         }
       };
@@ -236,19 +233,22 @@
           loadPending(1);
           return;
         }
-        detectionTimer = setInterval(async () => {
+        detectionTimer = window.createVisiblePoller(async () => {
           try {
-            const resp = await fetch('/api/dashboard/sync/status?job_id=' + jobId);
-            const data = await resp.json();
+            const resp = await fetch('/api/dashboard/sync/status?job_id=' + encodeURIComponent(jobId));
+            const data = await window.readJson(resp);
+            if (!detectionTimer) return;
             const job = data.job;
             if (!job || job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled') {
-              clearInterval(detectionTimer);
+              detectionTimer();
               detectionTimer = null;
               detecting.value = false;
               loadPending(1);
             }
           } catch (e) {
-            clearInterval(detectionTimer);
+            if (!detectionTimer || ![401, 403, 404].includes(e.status)) return false;
+            window.toast(e.message, 'error');
+            detectionTimer();
             detectionTimer = null;
             detecting.value = false;
           }
@@ -259,8 +259,10 @@
         loadPending(pendingQuery.page, pendingQuery.type);
       });
       onUnmounted(() => {
+        disposed = true;
         pendingRequestId += 1;
-        if (detectionTimer) clearInterval(detectionTimer);
+        detectionTimer?.();
+        detectionTimer = null;
       });
 
       return {

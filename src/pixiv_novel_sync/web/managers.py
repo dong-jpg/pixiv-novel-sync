@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..settings import DEFAULT_REQUEST_DELAY_SECONDS, Settings, load_settings
+from ..settings import DEFAULT_REQUEST_DELAY_SECONDS, Settings, _coerce_bool, load_settings
 from ..storage_db import Database, prepare_schema
 from .utils import (
     _atomic_write_yaml,
@@ -155,7 +155,6 @@ SETTINGS_SECTIONS: dict[str, frozenset[str]] = {
         {
             # 基础开关与输出
             "enabled",
-            "initial_manual_only",
             "download_assets",
             "write_markdown",
             "write_raw_text",
@@ -196,7 +195,6 @@ SETTINGS_SECTIONS: dict[str, frozenset[str]] = {
             "auto_sync_following_novels_enabled",
             "auto_sync_following_novels_interval_hours",
             "auto_sync_following_novels_cron",
-            "auto_sync_following_novels_users_limit",
             "auto_sync_user_status_enabled",
             "auto_sync_user_status_interval_hours",
             "auto_sync_user_status_cron",
@@ -252,6 +250,7 @@ class AutoSyncScheduler:
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _task_last_run: dict[str, float] = field(default_factory=dict)  # 每个任务的上次运行时间
     _task_next_run: dict[str, float] = field(default_factory=dict)  # 每个任务的下次运行时间
+    _schedule_versions: dict[str, int] = field(default_factory=dict)
     _task_intervals: dict[str, int] = field(default_factory=dict)  # 每个任务的间隔（小时）
     _task_crons: dict[str, str] = field(default_factory=dict)  # 每个任务的cron表达式
     _current_task_job_id: str | None = None  # 当前正在执行的定时任务 job id
@@ -390,6 +389,15 @@ class AutoSyncScheduler:
                     if self._lifecycle_release is not None:
                         self._lifecycle_release(self)
 
+    def _wake_analysis(self) -> bool:
+        if self.work_coordinator is None:
+            return False
+        try:
+            return bool(self.work_coordinator.wake("scheduler_tick"))
+        except Exception as error:
+            logger.warning("Analysis admission deferred (%s)", type(error).__name__)
+            return False
+
     def _run_scheduler_loop(self, stop_event: threading.Event) -> None:
         task_configs = SCHEDULER_TASK_CONFIGS
 
@@ -451,8 +459,7 @@ class AutoSyncScheduler:
                         self._task_crons[task_name] = cron_expr
 
                 if not settings.sync.auto_sync_enabled:
-                    if self.work_coordinator is not None:
-                        self.work_coordinator.wake("scheduler_tick")
+                    self._wake_analysis()
                     stop_event.wait(60)
                     continue
 
@@ -490,7 +497,7 @@ class AutoSyncScheduler:
                 # 旧行为是按 SCHEDULER_TASK_CONFIGS 的数组顺序扫描，谁排在前面谁先抢槽，
                 # 「收藏优先」只是数组顺序的巧合而不是设计；长任务一旦占住槽，收藏就得
                 # 干等一个退避周期。
-                if self.work_coordinator is not None and self.work_coordinator.wake("scheduler_tick"):
+                if self._wake_analysis():
                     stop_event.wait(SCHEDULER_PREEMPT_POLL_SECONDS)
                     continue
 
@@ -512,12 +519,20 @@ class AutoSyncScheduler:
                         ", ".join(due_tasks[1:]),
                     )
 
+                with self._lock:
+                    if self._task_next_run.get(task_name, 0) > time.time():
+                        continue
+                    version = self._schedule_versions.get(task_name, 0)
                 submitted = self._run_single_task(settings, task_name)
                 # 只有真的跑过才消费让位标记：submit 失败时不能顺手把连续让位计数清零，
                 # 否则护栏会被"反复提交失败"悄悄绕过。
                 preempted = self._consume_preemption_flag(task_name) if submitted else False
 
                 with self._lock:
+                    if submitted:
+                        self._task_last_run[task_name] = time.time()
+                    if version != self._schedule_versions.get(task_name, 0):
+                        continue
                     if not submitted:
                         # submit 失败/被占用：短退避后重试，而非顺延整个周期。
                         # 退避时长按优先级分级，P1 每分钟就再试一次。
@@ -528,7 +543,6 @@ class AutoSyncScheduler:
                             datetime.fromtimestamp(self._task_next_run[task_name]).strftime('%Y-%m-%d %H:%M:%S'),
                         )
                         continue
-                    self._task_last_run[task_name] = time.time()
                     if preempted:
                         # 让位不是"跑完了"：顺延整个周期等于白白跳过一轮。短退避后接着
                         # 从水位续跑（让位对象已经拿到槽，这段退避正好让它跑完）。
@@ -600,6 +614,7 @@ class AutoSyncScheduler:
                     continue
                 self._task_crons[name] = cron
                 self._task_intervals[name] = interval_hours
+                self._schedule_versions[name] = self._schedule_versions.get(name, 0) + 1
                 self._task_next_run[name] = self._compute_next_run(
                     cron, now, tz_name, float(interval_hours * 3600)
                 )
@@ -692,8 +707,7 @@ class AutoSyncScheduler:
         """查询某个 task_type 最近一次跑完的时间（epoch 秒），没有则返回 None。
 
         task_logs 已经记录了每次任务的 task_type/status/started_at/finished_at，
-        直接复用，不额外建表。手动触发的同一任务也算数——它同样刷新了数据，
-        没必要紧接着再跑一次定时同步。
+        仅恢复定时记录。单作者手动备份与定时轮转共用类型，但覆盖范围不同。
 
         ``partial``（熔断中止/本轮没跑完）同样算「跑过了」：排程只关心"上次什么时候
         跑的"，不关心跑得全不全。关注小说这类轮转任务每轮都是 partial，若只认
@@ -703,6 +717,7 @@ class AutoSyncScheduler:
             page=1,
             page_size=SCHEDULER_HISTORY_SCAN_LIMIT,
             task_type=task_log_type,
+            is_auto_sync=True,
             days=SCHEDULER_HISTORY_LOOKBACK_DAYS,
         )
         # get_task_logs 按 started_at 倒序，第一条已跑完的记录即最近一次
@@ -823,6 +838,12 @@ class AutoSyncScheduler:
 
         try:
             job = submit_task(settings, task_name)
+        except RuntimeError as exc:
+            if '已有同步任务正在运行' in str(exc):
+                logger.info('定时任务 %s 等待执行槽', task_name)
+            else:
+                logger.error('Failed to submit auto sync task %s: %s', task_name, exc)
+            return False
         except Exception as exc:
             logger.error("Failed to submit auto sync task %s: %s", task_name, exc)
             return False
@@ -1041,12 +1062,24 @@ class SettingsManager:
         config_data = _load_yaml_file(config_path)
         sync_data = config_data.setdefault("sync", {})
 
+        for setting in ('task_log_retention_days', 'pending_deletion_cleanup_confirmed_days'):
+            if setting in payload:
+                value = payload[setting]
+                if not str(value).isascii() or not str(value).isdecimal() or not 1 <= int(value) <= 36500:
+                    raise ValueError(f'{setting} 必须是 1 至 36500 之间的整数')
+        for setting in ('enabled', 'download_assets', 'write_markdown', 'write_raw_text',
+                        'sync_bookmarks', 'sync_following_users', 'sync_following_novels', 'sync_subscribed_series',
+                        *(task['setting_check'] for task in SCHEDULER_TASK_CONFIGS)):
+            if setting in payload and type(payload[setting]) is not bool:
+                raise ValueError(f'{setting} 必须为布尔值')
+            if setting in sync_data and isinstance(sync_data[setting], str):
+                sync_data[setting] = _coerce_bool(sync_data[setting], False)
+
         if "rescue_archive_read_enabled" in payload:
             if type(payload["rescue_archive_read_enabled"]) is not bool:
                 raise ValueError("扩展救援阅读权限必须为布尔值")
             sync_data["rescue_archive_read_enabled"] = payload["rescue_archive_read_enabled"]
         sync_data["enabled"] = bool(payload.get("enabled", sync_data.get("enabled", False)))
-        sync_data["initial_manual_only"] = bool(payload.get("initial_manual_only", sync_data.get("initial_manual_only", True)))
         sync_data["download_assets"] = bool(payload.get("download_assets", sync_data.get("download_assets", True)))
         sync_data["write_markdown"] = bool(payload.get("write_markdown", sync_data.get("write_markdown", True)))
         sync_data["write_raw_text"] = bool(payload.get("write_raw_text", sync_data.get("write_raw_text", True)))
@@ -1157,7 +1190,6 @@ class SettingsManager:
         sync_data["auto_sync_following_novels_enabled"] = bool(payload.get("auto_sync_following_novels_enabled", sync_data.get("auto_sync_following_novels_enabled", True)))
         sync_data["auto_sync_following_novels_interval_hours"] = _save_int("auto_sync_following_novels_interval_hours", 6)
         sync_data["auto_sync_following_novels_cron"] = _save_cron("auto_sync_following_novels_cron")
-        sync_data["auto_sync_following_novels_users_limit"] = _save_int("auto_sync_following_novels_users_limit", 0, min_value=0)
         sync_data["auto_sync_user_status_enabled"] = bool(payload.get("auto_sync_user_status_enabled", sync_data.get("auto_sync_user_status_enabled", True)))
         sync_data["auto_sync_user_status_interval_hours"] = _save_int("auto_sync_user_status_interval_hours", 6)
         sync_data["auto_sync_user_status_cron"] = _save_cron("auto_sync_user_status_cron")

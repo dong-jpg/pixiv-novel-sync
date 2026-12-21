@@ -80,6 +80,14 @@ function mount(name) {
     clearTimeout: id => timers.delete(id), setInterval: () => 1, clearInterval() {},
   });
   const base = fs.readFileSync(path.join(templateRoot, 'base.html'), 'utf8');
+  const visibility = new Set();
+  document.addEventListener = (name, handler) => visibility.add(handler);
+  document.removeEventListener = (name, handler) => visibility.delete(handler);
+  m.setHidden = hidden => {
+    document.hidden = hidden;
+    for (const handler of visibility) handler();
+  };
+  vm.runInContext(base.slice(base.indexOf('window.readJson ='), base.indexOf('window.formatDbTime =')), context);
   for (const helper of ['errorText', 'formatDbTime']) {
     const source = base.match(new RegExp(`window\\.${helper} = function[\\s\\S]*?\\n    };`));
     assert(source, `Use the real shared ${helper} helper`);
@@ -123,6 +131,66 @@ function mount(name) {
   m.stop = () => unmounted.forEach(fn => fn());
   return m;
 }
+
+test('poller pauses when hidden, serializes refreshes, backs off and releases listeners', async () => {
+  const page = mount('dashboard.html');
+  const first = deferred();
+  let calls = 0;
+  const stop = page.window.createVisiblePoller(() => {
+    calls++;
+    if (calls === 1) return first.promise;
+    return calls !== 2;
+  }, 1000);
+  page.setHidden(true);
+  await page.advanceTime(30000);
+  assert.equal(calls, 0);
+  page.setHidden(false);
+  page.setHidden(true);
+  page.setHidden(false);
+  await page.advanceTime(30000);
+  assert.equal(calls, 1);
+  first.resolve(true);
+  await tick();
+  assert.equal(calls, 2);
+  await page.advanceTime(1999);
+  assert.equal(calls, 2);
+  await page.advanceTime(1);
+  assert.equal(calls, 3);
+  await page.advanceTime(1000);
+  assert.equal(calls, 4);
+  stop();
+  page.setHidden(true);
+  page.setHidden(false);
+  await page.advanceTime(30000);
+  assert.equal(calls, 4);
+});
+
+test('dashboard refreshes stats on return and stops all reads on unmount', async () => {
+  const page = mount('dashboard.html');
+  await page.start();
+  page.setHidden(true);
+  page.gets.length = 0;
+  await page.advanceTime(30000);
+  assert.equal(page.gets.length, 0);
+  page.setHidden(false);
+  await tick();
+  assert.deepEqual(page.gets.map(call => call.url).sort(), [
+    '/api/dashboard/auto-sync/status', '/api/dashboard/status', '/api/dashboard/sync/status',
+  ]);
+  page.stop();
+  page.setHidden(true);
+  page.setHidden(false);
+  await page.advanceTime(30000);
+  assert.equal(page.gets.length, 3);
+});
+
+test('readJson distinguishes expired login, forbidden actions and invalid HTML', async () => {
+  const {readJson} = mount('dashboard.html').window;
+  await assert.rejects(readJson(response({}, 401)), /重新登录/);
+  await assert.rejects(readJson(response({detail: '没有权限执行此操作'}, 403)), /没有权限执行此操作/);
+  await assert.rejects(readJson({status: 200, ok: true, json: async () => { throw Error('HTML'); }}), /响应格式错误/);
+  await assert.rejects(readJson(response({ok: false, error: '操作失败'})), /操作失败/);
+});
 
 // Models the existing API, including its default omission of dismissed/muted and
 // its authoritative page clamp. This is an HTTP boundary double, never a real DB.
@@ -583,6 +651,15 @@ test('preferences load recommendations independently of a slow or failed profile
   await tick();
   assert.equal(startedRecommendations, true);
   assert.equal(m.state.recommendationItems.value[0].id, 8);
+});
+
+test('homepage toggle follows configured enablement even while the scheduler is still running', async () => {
+  const mounted = mount('dashboard.html');
+  mounted.state.autoSyncStatus.value = {enabled: false, running: true};
+  mounted.get = async () => response({enabled: true, running: true});
+  await mounted.state.toggleAutoSync();
+  assert.equal(JSON.parse(mounted.writes[0].options.body).enabled, true);
+  assert.equal(mounted.state.autoSyncEnabled.value, true);
 });
 
 test('homepage retains scheduler toggling, task labels/progress and manual versus scheduled stop', async () => {

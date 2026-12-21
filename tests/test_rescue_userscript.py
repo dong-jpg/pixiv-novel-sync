@@ -741,6 +741,19 @@ def test_userscript_fixture_reader_minimizes_and_reopens(rescue_browser) -> None
     page.close()
 
 
+@pytest.mark.parametrize('marker', ['', '&pixiv_rescue=1'])
+def test_matching_rescue_intent_is_consumed_once(rescue_browser, marker):
+    page = rescue_browser.new_page()
+    def prepare(current):
+        current.evaluate("sessionStorage.setItem('pixivRescueIntent', JSON.stringify({type:'novel',id:101,at:Date.now()}))")
+
+    hits = _install_script(page, PIXIV_404_SHELL, {}, path='/novel/show.php?id=101' + marker, before_inject=prepare)
+    page.locator('.pixiv-rescue-error').wait_for(state='visible')
+    assert not hits
+    assert page.evaluate("sessionStorage.getItem('pixivRescueIntent')") is None
+    page.close()
+
+
 def test_userscript_fixture_rescue_intent_survives_failure_with_retry(rescue_browser) -> None:
     """带标记进入但备份请求失败：阅读层里给错误与「重试」，不是死路。"""
     page = rescue_browser.new_page()
@@ -1767,6 +1780,10 @@ def test_userscript_fixture_info_sheet_closes_on_spa_route_change(rescue_browser
         page.get_by_role("dialog", name="作品情报").wait_for(state="visible")
 
     open_sheet()
+    page.keyboard.press('Escape')
+    assert page.evaluate(sheets) == 0
+    assert page.evaluate('document.activeElement.textContent').strip() == '浏览更多'
+    open_sheet()
     # 地址没变：1 秒路由轮询不能把刚打开的面板关掉
     page.wait_for_timeout(1300)
     assert page.evaluate(sheets) == 1
@@ -1904,8 +1921,10 @@ def test_userscript_fixture_healthy_novel_page_records_no_dom_changes(rescue_bro
     def watch(target) -> None:
         target.evaluate("() => window.scrollTo(0, 600)")
         target.evaluate(
-            """() => { window.__mutations = [];
+            """() => { window.__mutations = []; window.__bootCount = 0;
               new MutationObserver((records) => records.forEach((r) => {
+                window.__bootCount += Array.from(r.addedNodes).filter(node =>
+                  node.nodeType === 1 && node.hasAttribute('data-pixiv-rescue-boot')).length;
                 const nodes = Array.from(r.addedNodes).concat(Array.from(r.removedNodes));
                 const own = nodes.length && nodes.every((n) => n.nodeType === 1 &&
                   (n.hasAttribute('data-pixiv-rescue-boot') || n.tagName === 'SCRIPT'));
@@ -1919,7 +1938,7 @@ def test_userscript_fixture_healthy_novel_page_records_no_dom_changes(rescue_bro
     assert page.evaluate("window.__rescueRequests") == []
     assert page.evaluate("window.__mutations") == []
     assert page.evaluate("window.scrollY") == 600
-    assert page.locator("[data-pixiv-rescue-boot]").count() == 1
+    assert page.evaluate("window.__bootCount") == 1
     context.close()
 
 
@@ -2014,6 +2033,49 @@ def test_userscript_fixture_ten_thousand_blank_lines_render_in_linear_time(rescu
 def _held_lookup_novel(novel_id: int, title: str) -> dict:
     return {"novels": [{"novel_id": novel_id, "title": title, "author_name": "作者", "has_cover": False,
                         "personal_hold": True}], "series": []}
+
+
+@pytest.mark.parametrize(("http_status", "backoff_ms"), [(200, 15000), (429, 60000)])
+def test_list_lookup_retries_after_invalid_payload_or_rate_limit(rescue_browser, http_status, backoff_ms):
+    page = rescue_browser.new_page()
+    try:
+        url = LOOKUP_URL + "101"
+        page.add_init_script("window.__lookupClock = Date.now(); Date.now = () => window.__lookupClock;")
+        _install_list_script(page, '<ul id="list">' + _broken_card_html(101) + '</ul>', {
+            url: {"__raw": {"status": http_status, "body": '{"ok":true,"data":{}}'}},
+        }, {"pixivRescueToken": LIST_TOKEN})
+        page.locator('[data-pixiv-rescue-notice]').wait_for()
+        page.evaluate("""([url, data, backoff]) => {
+            window.__rescueResponses[url] = data;
+            window.__lookupClock += backoff - 1;
+            document.querySelector('#list').replaceWith(document.querySelector('#list').cloneNode(true));
+        }""", [url, _held_lookup_novel(101, "恢复的备份"), backoff_ms])
+        page.wait_for_timeout(500)
+        assert _feed_requests(page, url) == 1
+        assert page.locator('[data-pixiv-rescue="card"]').count() == 0
+        page.evaluate("window.__lookupClock += 1")
+        page.locator('.pixiv-rescue-rescued-title', has_text='恢复的备份').wait_for()
+        assert _feed_requests(page, url) == 2
+    finally:
+        page.close()
+
+
+def test_list_lookup_defers_offscreen_cover_until_near_viewport(rescue_browser):
+    page = rescue_browser.new_page()
+    try:
+        entry = _held_lookup_novel(101, "屏幕外的备份")
+        entry["novels"][0]["has_cover"] = True
+        html = '<div style="height:5000px"></div><ul id="list">' + _broken_card_html(101) + '</ul>'
+        _install_list_script(page, html, {LOOKUP_URL + "101": entry}, {"pixivRescueToken": LIST_TOKEN})
+        title = page.locator('.pixiv-rescue-rescued-title', has_text='屏幕外的备份')
+        title.wait_for()
+        cover_url = "https://pixiv.dongboapp.com/api/rescue/v1/novels/101/cover"
+        assert _feed_requests(page, cover_url) == 0
+        title.scroll_into_view_if_needed()
+        page.wait_for_function("url => window.__rescueRequests.some(item => item.url === url)", arg=cover_url)
+        assert _feed_requests(page, cover_url) == 1
+    finally:
+        page.close()
 
 
 # 应答回来之前卡片变成了什么样（模拟 Vue 翻页复用同一个节点、或整块换掉）

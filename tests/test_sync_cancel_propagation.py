@@ -51,7 +51,8 @@ def test_local_cancellation_before_commit_prevents_database_publication(tmp_path
         db.close()
 
 
-def test_sync_engine_does_not_swallow_interrupted_error() -> None:
+@pytest.mark.parametrize('module', ['sync_engine.py', 'sync/following_rotation.py'])
+def test_sync_engine_does_not_swallow_interrupted_error(module) -> None:
     """宽泛的 except Exception 之前，同一 try 必须先显式重抛 InterruptedError。
 
     取消传播协议要求任务把 InterruptedError 一路抛给 JobRunner 转成 CANCELLED。
@@ -59,7 +60,7 @@ def test_sync_engine_does_not_swallow_interrupted_error() -> None:
     `except InterruptedError:` 且其体是 `raise`」——中间允许夹其他具体异常
     的 handler（如 RemoteListTruncated），它们不影响取消的传播。
     """
-    source = Path("src/pixiv_novel_sync/sync_engine.py").read_text(encoding="utf-8")
+    source = (Path('src/pixiv_novel_sync') / module).read_text(encoding='utf-8')
     lines = source.splitlines()
     missing: list[int] = []
     for index, line in enumerate(lines):

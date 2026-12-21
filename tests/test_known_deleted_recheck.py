@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from pixiv_novel_sync.jobs import services
 from pixiv_novel_sync.models import SourceRecord
 from pixiv_novel_sync.storage_db import Database
-from pixiv_novel_sync.sync_engine import BookmarkNovelSyncService
+from pixiv_novel_sync.sync_engine import BookmarkNovelSyncService, _recently_confirmed_deleted_novel_ids
 
 
 def _days_ago(days: float) -> str:
@@ -37,11 +37,11 @@ def _seed(db: Database, rows: list[tuple[int, str, str | None]]) -> None:
     db.conn.commit()
 
 
-def _status_settings(tmp_path: Path, batch_size: int) -> SimpleNamespace:
+def _status_settings(tmp_path: Path) -> SimpleNamespace:
     return SimpleNamespace(
         pixiv=SimpleNamespace(user_id=999),
         storage=SimpleNamespace(db_path=tmp_path / "test.db"),
-        sync=SimpleNamespace(delay_seconds_between_skips=0, novel_status_batch_size=batch_size),
+        sync=SimpleNamespace(delay_seconds_between_skips=0),
     )
 
 
@@ -68,7 +68,8 @@ def test_novel_status_defers_recently_confirmed_deleted_and_fills_the_batch(tmp_
     monkeypatch.setattr(services, "_ensure_storage_dirs", lambda settings: None)
     monkeypatch.setattr(services, "_check_novel_status", check)
 
-    stats = services.run_novel_status_task(_status_settings(tmp_path, batch_size=3))
+    monkeypatch.setattr(services, 'NOVEL_STATUS_BATCH_SIZE', 3)
+    stats = services.run_novel_status_task(_status_settings(tmp_path))
 
     # 名额让给后面的作品，而不是被降频的那本占着
     assert checked == [1, 3, 4]
@@ -92,6 +93,41 @@ class _DetectApi:
 
     def parse_qs(self, next_url):
         return None
+
+
+def test_unknown_check_does_not_renew_deleted_cooldown(tmp_path):
+    db = Database(tmp_path / 'test.db')
+    db.init_schema()
+    try:
+        _seed(db, [(1, 'deleted', _days_ago(8)), (2, 'deleted', None)])
+        for novel_id in (1, 2):
+            db.upsert_novel_status(novel_id, 'unknown')
+        assert _recently_confirmed_deleted_novel_ids(db) == set()
+        db.upsert_novel_status(1, 'deleted')
+        db.upsert_novel_status(1, 'unknown')
+        assert _recently_confirmed_deleted_novel_ids(db) == {1}
+    finally:
+        db.close()
+
+
+def test_unavailable_candidate_detail_does_not_create_pending_deletion(tmp_path):
+    db = Database(tmp_path / 'test.db')
+    db.init_schema()
+    try:
+        _seed(db, [(1, 'normal', None), (9, 'normal', None)])
+        for novel_id in (1, 9):
+            db.upsert_source(SourceRecord(novel_id, 'bookmark_public', '999'))
+        api = _DetectApi([9])
+        api.novel_detail = lambda novel_id: None
+        settings = _status_settings(tmp_path)
+        settings.sync.delay_seconds_between_pages = 0
+        settings.sync.delay_seconds_between_items = 0
+        service = BookmarkNovelSyncService(api, db, SimpleNamespace(), settings)
+        result = service.detect_unbookmarked_novels(999, ['public'])
+        assert result['incomplete'] and result['aborted_reason'] == 'detail_unavailable'
+        assert result['failed'] == 1 and db.get_pending_deletion_count() == 0
+    finally:
+        db.close()
 
 
 def test_pending_detection_skips_recently_confirmed_deleted_candidates(tmp_path: Path) -> None:

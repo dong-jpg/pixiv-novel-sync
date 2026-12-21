@@ -80,7 +80,7 @@
       busy: {}, errors: {}, pending: null, notice: '', writeError: '', admissionReady: true,
       activateConfirmed: false, deleteConfirmed: false,
     });
-    let live = true, timer = null;
+    let live = true, timer = null, pollFailures = 0;
     const owners = new Map(), knownProfiles = new Map(), knownBatches = new Map();
     const stops = [];
     const identity = kind => JSON.stringify(pl.form[kind]);
@@ -160,13 +160,15 @@
         pl.library.batches.some(row => activeBatches.includes(row.status)) || pl.library.policy?.enabled;
       if (!live || root.document.hidden || !active) return;
       timer = root.setTimeout(async () => {
-        timer = null; await refreshState();
-        if (pl.selectedBatchId && pl.batch && activeBatches.includes(pl.batch.status)) await loadBatch(pl.offset);
+        timer = null;
+        const loaded = await refreshState(false);
+        if (loaded && live && !root.document.hidden && pl.selectedBatchId && pl.batch && activeBatches.includes(pl.batch.status)) await loadBatch(pl.offset);
         poll();
-      }, 4000);
+      }, Math.min(60000, 4000 * 2 ** pollFailures));
     }
-    async function refreshState() {
+    async function refreshState(reschedule = true) {
       const loaded = await read('state', BASE + '/state', applyState);
+      pollFailures = loaded ? 0 : Math.min(pollFailures + 1, 4);
       if (loaded && pl.selectedProfileId && pl.profile?.status !== 'deleted' &&
           !pl.profiles.runs.some(row => String(row.run_id) === pl.selectedProfileId)) {
         // Metadata lists omit deleted (and older) rows. Clear the visible copy
@@ -174,7 +176,8 @@
         cancelRead('profile'); pl.profile = null;
         await loadProfile();
       }
-      poll(); return loaded;
+      if (reschedule) poll();
+      return loaded;
     }
     async function reloadAgents() {
       return read('agents', '/api/dashboard/ai/agents', rows => {

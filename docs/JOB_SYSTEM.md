@@ -1,295 +1,232 @@
 # Job System 开发者文档
 
-定时用户备份传播 `truncated/incomplete/aborted_reason`，单本获取失败也显示部分完成，正常轮转标记不能掩盖失败；取消不计失败用户。归档暂存在搬移前登记；恢复冲突或回滚失败保留已有副本，带 `.recovery-required` 标记的目录不被启动清扫删除。人工恢复应核对原路径与暂存路径，不要直接清空 `.trash`。最新验证见 [项目现状](STATUS.md)。
-
-> 本文描述同步/后台任务(非 AI 生成)的统一 Job 管线。以源码为准:
-> `src/pixiv_novel_sync/jobs/{models,manager,runner,tasks}.py`、
-> `src/pixiv_novel_sync/web/managers.py`、`src/pixiv_novel_sync/webapp.py`、
-> `src/pixiv_novel_sync/settings.py`。
+本页说明 Web、CLI 和定时任务如何共享执行逻辑，以及如何从日志判断一轮任务实际完成了什么。代码路径均相对 `src/pixiv_novel_sync/`。配置默认值与示例见 §5；部署与验证现状见 [项目现状](STATUS.md)。
 
 ## 1. 核心管线与状态机
 
-### 1.1 数据流
-
-```
-JobSpec (source, job_type, task_types, params)
-    │  JobManager.submit()        # 生成 uuid job_id,创建 JobState(QUEUED)
-    ▼
-JobState (status/message/progress/stats/logs/error/时间戳)
-    │  JobRunner.run(job_id)      # 获取运行槽位,逐个 task_type 执行
-    ▼
-executor(task_type, context)     # 即 jobs/tasks.py:execute_task
-    │  按字符串 task_type 分派到具体任务实现
-    ▼
-task_stats dict → merge_stats() 累加进 JobState.stats
+```text
+JobSpec(source, job_type, task_types, params)
+  → JobManager.submit() → JobState(QUEUED)
+  → JobRunner.run(job_id) → 取得唯一运行槽
+  → 逐项调用 executor(task_type, context)
+  → FinalizationClaim.finish() → 合并统计，最后一项结束整个 Job
 ```
 
-关键类型(`jobs/models.py`,均为 `slots=True` dataclass 或 `str` Enum):
+`jobs/models.py` 中的 `JobSource` 区分 `WEB`、`CLI`、`SCHEDULER`、`SYSTEMD`。`JobType` 是业务分类，`task_types` 是具体任务字符串列表，如 `bookmark`、`following_novels`、`user_backup:12345`。一个 Job 可以顺序执行多个任务。`jobs/registry.py:TASKS` 统一声明标签、调度别名、优先级和可让位属性；常规执行分派在 `jobs/tasks.py:execute_task`。
 
-- `JobSource`:`WEB` / `CLI` / `SCHEDULER` / `SYSTEMD` — 触发来源标记。
-- `JobType`:`SYNC` / `STATUS_CHECK` / `PENDING_DELETION_DETECTION` / `USER_BACKUP` / `PREFERENCE_ANALYZE` / `RECOMMENDATION_RUN` / `WORK_ANALYSIS` / `PREFERENCE_SUMMARIZE`。
-- `JobSpec`:一次提交的静态描述;`task_types` 是**普通字符串列表**(如 `"bookmark"`、`"user_backup:12345"`),不是枚举。
-- `JobState`:运行时状态,内含 `logs`(`JobLogEntry` 列表,上限 `max_logs=500`)、`progress`、`stats`。
+### 1.1 状态与收尾
 
-### 1.2 JobStatus 状态机
+- `QUEUED → RUNNING → SUCCEEDED` 表示执行器正常返回并成功收尾。未处理异常进入 `FAILED`；`InterruptedError` 进入 `CANCELLED`。执行结果是否完整另按 §3.5 判定。
+- `request_cancel` 可将排队或运行中的任务置为 `CANCEL_REQUESTED`。启动前已取消时，`mark_running` 拒绝启动，runner 直接结束为 `CANCELLED`。终态和已领取收尾权的任务拒绝取消。
+- 推荐、画像发布等有最终副作用的任务须先调用 `context["claim_finalization"]()`。`try_begin_finalization` 的一次性令牌由 `finish` 或 `abort` 释放；`finish` 在锁内合并本项统计，最后一项才设置整个 Job 的终态。未主动领取时由 runner 补领。领取失败时保留已返回的统计，有取消请求则取消，否则按收尾异常失败。
 
-```
-QUEUED ──mark_running──▶ RUNNING ──finalization──▶ SUCCEEDED
-   │                        │  │
-   │                        │  └─异常─▶ FAILED
-   │◀──request_cancel 可作用于 QUEUED/RUNNING──┐
-   └──▶ CANCEL_REQUESTED ──runner 察觉──▶ CANCELLED
-```
+### 1.2 并发边界
 
-- 终态集合 `_TERMINAL_STATUSES = {SUCCEEDED, FAILED, CANCELLED}`;终态后 `request_cancel` 返回 False。
-- `mark_running` 在状态已是 `CANCEL_REQUESTED` 时返回 False,runner 据此直接 `mark_cancelled`(取消先于启动的窗口)。
-- **Finalization 协议**:任务收尾通过 `try_begin_finalization(job_id)` 领取一次性 claim(token 校验,防重入),`claim.finish(task_stats, is_last_task=...)` 在锁内合并 stats 并在最后一个任务时置为 `SUCCEEDED`。一旦某个 job 进入 finalization,`request_cancel` 也会拒绝——保证"要么完整收尾,要么取消",不会两者交错。
-- `JobRunner.run` 的每轮循环:先查 `is_cancel_requested` → 执行 executor → 若任务内部没主动 claim 则由 runner 补 claim → claim 失败则合并已得 stats,已请求取消时 `mark_cancelled`,否则 `mark_failed("finalization claim lost")`。`InterruptedError` 映射为 CANCELLED,其他异常映射为 FAILED(错误写入 job log)。
+每个 `JobManager` 有一个 `BoundedSemaphore(1)`，限制的是**同一实例同时执行的 Job 数**，不是可见的排队数，也不是跨进程锁。`acquire_run_slot(job_id)` 可接收为该 Job 预留的槽。未取得槽时，业务分析任务可退回等待，普通任务失败。释放运行槽会通知协调器；不能只凭上个 Job 已显示终态就假定信号量已释放。
 
-### 1.3 并发约束(JobManager)
-
-- `JobManager` 持有 `BoundedSemaphore(1)`:`acquire_run_slot()` 非阻塞获取,失败时 runner 直接 `mark_failed(job_id, "已有任务正在运行")`。即**同一个 JobManager 实例内全局串行**。
-- Job 历史保留在内存 `OrderedDict`(上限 `max_jobs=50`),`cleanup_old_jobs` 只清理终态任务。
-- `merge_task_stats` 在锁内合并,避免 worker 线程写 stats 与 Flask 请求线程序列化 stats 并发冲突。
+`JobState` 是内存实时视图；管理器默认保留 50 个 Job，超限只清理终态记录。单 Job 最多 500 条内存日志，截断时保留开头和结尾。Web 用 `task_logs` 保存持久镜像，持久统计还会按大小裁剪；不要把日志当作续跑游标或完整业务数据。
 
 ## 2. 三个触发源
 
-同一套 `JobManager + JobRunner + execute_task`,三种入口:
+### 2.1 CLI（`cli.py`）
 
-### 2.1 CLI(`cli.py`)
+`sync`、`status-check`、`pending-deletion-detection`、`user-backup <id>` 通过 `build_job_spec_from_args` 和 `run_job_command` 建立独立管理器，同步运行并输出 JSON。仅 `succeeded` 返回 0，`partial`、`failed`、`cancelled` 返回 1。旧入口 `sync-bookmarks` 直接调 `run_bookmark_sync`，但使用相同的结果判定。CLI 与 Web 不共享运行槽，不要用外部定时器和 Web 调度器重复执行同一份同步。
 
-`pixiv-novel-sync sync ...` 等子命令通过 `build_job_spec_from_args` 构造 `JobSpec(source=JobSource.CLI, ...)`,进程内新建独立的 `JobManager` + `JobRunner`(executor 为 `lambda: execute_task(task_type, settings, context)`),同步跑完退出。CLI 进程与 web 进程**不共享**管理器,互相没有单活跃约束。
+### 2.2 Web（`webapp.py:create_app`）
 
-### 2.2 Web(`webapp.py:create_app`)
+`web/sync_routes.py` 注册同步、取消、调度控制和耗时预算接口。手动单任务入口接受 `jobs/registry.py:TASKS` 中设有 `scheduler_name` 的任务，使用任务键 `task.key`。`bookmarks` 和 `following_list` 仅为调度别名，对应的手动任务键为 `bookmark` 和 `following_users`。
 
-- app 级共享一个 `shared_job_manager`(`app.config["job_manager"]`)与 `shared_job_runner`(executor 为 `run_web_task`,每次执行前用 `SettingsManager` 重新加载 settings)。
-- 提交入口 `_submit_shared_job`(暴露为 `app.config["submit_shared_web_job"]`):
-  1. **单活跃任务约束**:调用 `_has_active_shared_jobs` 检查共享管理器中是否存在 `QUEUED/RUNNING/CANCEL_REQUESTED` 的 job，有则抛 `RuntimeError("已有同步任务正在运行…")`。这是提交时的软约束，配合 JobManager 信号量。
-  2. 写入 **task_logs 镜像**:先在锁外 `db.create_task_log(task_type, task_name, is_auto_sync=...)`(此时还没有 job_id),再次检查单活跃约束后 `submit`,把返回的 `log_id` 存进 `job.progress["log_id"]`,并把 `job_id` 回填到该行(回填失败会把已入队的 job 标成 failed)。
-  3. `run_async=True` 时起 **daemon 线程**执行 `_run_shared_web_job(job_id)`。
-- `_run_shared_web_job`:调用 `shared_job_runner.run(job_id)`,结束后按最终 `JobStatus` 把 stats/logs/error 回写到 `task_logs` 表(`db.update_task_log`)——这就是「任务日志」页的数据来源。内存 JobState 是实时视图,task_logs 是持久化镜像。
+`shared_job_manager`、`shared_job_runner` 和 `WorkAnalysisCoordinator` 管理后台工作。普通任务由 `run_web_task` 加载设置后转给 `execute_task`；作品分析 `WORK_ANALYSIS` 与个人画像 `PREFERENCE_SUMMARIZE` 由 Web 业务执行器处理，不是 CLI 任务。
 
-### 2.3 Scheduler(`web/managers.py:AutoSyncScheduler`)
+1. `_submit_shared_job` 在创建 `task_logs` 行前后，分别在锁内调用 `_check_shared_admission`，中间的数据库写入不占管理器锁。通过后关联 `job_id` 和 `job.progress["log_id"]`。提交失败须收口已创建的日志，不能留下一直运行中的镜像。
+2. `shared_admission_snapshot()` 区分活动任务和等待任务。普通直接提交要求没有活动或等待任务。定时任务只在没有活动任务、且优先级严格高于等待队首时可先行。Web 同步走 `WorkAnalysisCoordinator.request_sync`：普通同步已运行时拒绝重复提交；业务分析占槽时可让同步进入按优先级排序的等待队列，等待上限为 8。业务分析优先级为 4，不抢同步的槽。
+3. `reserve_shared_start` 只给空闲时的队首预留槽，启动失败要归还。`_launch_shared_web_job` 启动后台线程，`_run_shared_web_job` 运行并通知协调器，`_persist_shared_job_result` 把终态、日志、统计和错误写回。等待中的业务任务取消也要通知其业务层。
 
-2026-11-12 的 `WORK_ANALYSIS` 与 `PREFERENCE_SUMMARIZE` 是 Web 业务任务，由持久业务意图进入同一个共享槽，优先级为4；同步仍优先。全库自动发现只读取有界元数据并准备原作品父任务，不增加生成队列或 CLI 执行器。画像通用 JobSpec 只携带 run_id，结果日志只含计数/ID；个人画像保存在独立业务表。
+### 2.3 Scheduler（`web/managers.py:AutoSyncScheduler`）
 
-自动作品策略与普通同步总开关独立：策略开启时关闭自动同步仍保留原调度线程，循环不提交普通同步任务。进程重启暂停作品/批次、停止遗留画像并保留预算，不自动重发付费调用。等待画像取消后通过窄完成回调立即同步业务终态，即使没有下一次调度 tick 也不会残留 queued。
-
-- `create_app` 里按 `_scheduler_registry_key(db_path)` 的模块级注册表 + Werkzeug reloader 检测(`WERKZEUG_RUN_MAIN`)保证只启动一份。
-- 调度器持有回调:`submit_task=_submit_scheduler_task`(内部走 `_submit_shared_job(..., is_auto_sync=True, run_async=False)`)、`run_task=_run_shared_web_job`、`cancel_task=shared_job_manager.request_cancel`——即定时任务与手动 web 任务**共用同一个 JobManager**,天然互斥。
-- 主循环(`_run_scheduler_loop`,空闲时每 30s 醒一次):每轮重新 `load_settings`;`auto_sync_enabled=False` 则空转;为新任务补 `_task_next_run`,然后 `_collect_due_tasks` 收集所有到点任务、按 `(priority, 逾期最久)` 排序、**只提交第一个**(详见 3.6)。可让位的长任务跑在独立线程上,主线程同时轮询是否有更高优先级任务到点。
-- 附带职责:每小时按 `sync.task_log_retention_days`（默认 14 天）清理 `task_logs`、AI jobs 和模型同步 operation。调度器显式传入配置天数；直接调用清理函数而不传参数时，函数默认仍是 3 天。首轮尝试初始化救援目录。
-- `stop()` 会取消当前定时任务并停线程;lifecycle claim/release 回调防止多 owner 竞争。
+- Web 使用按数据库绝对路径索引的进程内注册表和 Werkzeug reloader 检测来避免重复启动。部署应保留一个 Web 进程；多 worker 不共享注册表或运行槽。
+- `_submit_scheduler_task` 经 `_scheduler_job_spec` 归一化任务名，再调用 `_submit_shared_job(is_auto_sync=True, run_async=False, ...)`，由调度器负责执行。Web 手动任务和定时任务互斥，定时任务不会独立开第二个执行槽。
+- 循环读取设置、维护下次执行时间并挑选到点任务。普通同步总开关关闭时不提交这 11 类任务，但独立启用的自动作品分析仍可唤醒。全库自动发现只准备有界业务工作；重启不自动重发已中断的付费调用。
+- 调度器运行时尝试初始化缺失的救援目录，处理过期的 AI 任务，并按小时清理任务日志、AI 任务和模型同步操作。`sync.task_log_retention_days` 默认 14 天。`stop()` 请求协作取消，不强杀线程。
 
 ## 3. 协作式取消协议
 
-取消是**协作式**的,没有强杀线程:
+Web 手动任务通过 `POST /api/dashboard/sync/cancel` 请求取消，定时任务也可用 `POST /api/dashboard/auto-sync/stop-task`。runner 在每项开始前检查取消；任务应在列表请求、批次、文件写入和收尾边界轮询 `stop_requested()`。限速等待使用 `cancellable_sleep`、`_sleep_with_cancel` 或 `_sleep_with_progress_cancel`，不要一次睡完整个间隔。不要把 `InterruptedError` 捕获成下载失败。已持久化的逐篇进度可以保留，但不得发布未经核验的完整目录或覆盖旧画像。
 
-1. 外部调用 `JobManager.request_cancel(job_id)` → 状态置 `CANCEL_REQUESTED`(终态或已进入 finalization 则拒绝)。手动任务走 `POST /api/dashboard/sync/cancel`（可带 `job_id`，缺省取最新任务）；定时任务走 `POST /api/dashboard/auto-sync/stop-task` 或 `scheduler.stop`。
-2. 任务侧感知有三层:
-   - `JobRunner` 在每个 task_type 开始前检查 `is_cancel_requested`;
-   - `execute_task` 通过 `_stop_requested_from_context(context)` 构造 `stop_requested()` 闭包(内部即 `manager.is_cancel_requested(job_id)`),传给各任务实现;长任务在批次边界 / progress 回调里轮询,发现取消就抛 `InterruptedError("Task stopped by user")`;
-   - 收尾前的 `claim_finalization()` 失败也等价于取消。
-3. `JobRunner` 捕获 `InterruptedError` → `mark_cancelled`;已合并的部分 stats 保留。
+### 3.1 收藏同步与取消检测
 
-因此新任务实现**必须**定期调用 `stop_requested()`,否则无法被取消(manager/job_id 缺失时该闭包恒返回 False,CLI 裸调用也能安全运行)。
+- `bookmark` 对每个账号、公开/私密范围分别维护 `bookmark_sweep_v1:<owner>:<scope>`。`bookmark_max_pages_per_run` 留空跟随 `max_pages_per_run`。首次补齐和周期复查分开：`archive_rescan_days=0` 仅关闭周期复查，未完成的首次补齐继续。分页预算足够时先看最新页，整页都是新收藏时优先沿新页继续，保留旧断点；只有 1 页时在首页与断点间轮换。完成基线后增量路径可在连续两页无变化时结束。
+- 公开和私密交替处理，共享 `max_items_per_run`；预算为 1 时下轮起始范围持久轮换。已完整归档的本地跳过、明确不可取的正文和失败冷却不占条目预算。遇到实际未处理条目才报 `budget_exhausted`；收藏分页或条目截断仍是 `truncated`，不要与正常的系列或作者分批混淆。失败页保留重试位置，不让单篇冷却长期挡住后续页。
+- `sync/archive_page.py` 按页读取正文、附件与回扫状态，仍要校验磁盘文件。缺失或空的已启用 TXT、Markdown 可从数据库恢复。缺图先用已知地址补，失败才刷新作品详情和正文，当前轮不重复下载相同失效地址。只有确认缺失资源已补齐才算成功；`assets_repaired`、`failed_assets` 区分补图与失败。
+- 收藏范围变化会同步迁移可确认属于该作品的目录、附件路径和收藏来源。冲突或路径不明时保留原件，报 `archive_scope_error`，后续可重试。归档回滚失败时保留 `.recovery-required` 与已有副本，恢复前核对原路径及暂存路径，不要直接清空 `.trash`。
+- `pending_deletion_detection` 与同步共用收藏分页校验。账号、范围、ID 或续页不可信时，不用残缺列表做差集。追更网页也须有业务成功标记和一致的分页总数。检测子任务有错误、截断或失败项时，原因上提到外层统计。检测不会自动确认删除。`pending_deletion_cleanup_confirmed_days` 只清理已确认或已恢复且 `keep_local=0` 的历史记录。
+- 取消收藏检测只匹配当前账号的来源键。详情 ID 不匹配或明确仍在收藏时，不新增候选。任一可靠收藏页重新看到作品时即可撤销相应待确认或保留标记，即使后续分页失败也有效。追更须在完整的远端清单中重新看到系列才撤销，回退到本地订阅列表不算。
 
-## 3.5 partial 终态、熔断与分批轮转
+### 3.2 关注新作与作者历史
 
-`JobStatus` 只有 `SUCCEEDED/FAILED/CANCELLED` 三个终态,但**持久化到 `task_logs` 的状态多一个 `partial`**。两者不是一一对应:
+`following_list` 依账号、公开/私密范围发布完整名单，分页保护独立使用 `FOLLOWING_LIST_MAX_PAGES = 50`。缺失或过期时刷新，新作和备份可复用 36 小时内的快照。失败不覆盖旧快照；用户状态检查没有可信名单时报告 `following_snapshot_unavailable`，不扫描整个 `users` 表。
 
-- `webapp.py:_task_log_status_for_stats(stats)` 在 job 成功收尾时判定写入 `task_logs` 的状态。stats 里带 `aborted_reason`(熔断中止)或 `truncated`(分页触顶)的,一律记 `partial`;单独出现的 `incomplete`(如订阅系列中止)也记 `partial`,唯一例外是同时带 `rotation_pending`(关注作者按轮转只覆盖部分、撞到单作者配额——跑不完是设计如此),这种轮次记 `succeeded`。前端「任务日志」页把 `partial` 显示为黄色「部分完成」并展示中止原因。
-- **`remaining` / `users_remaining` 不作为判定依据**——分批轮转任务每轮本来就有剩余,否则每轮都会变成 partial。
+**关注新作**：定时、Web 手动和 CLI 的 `following_novels` 都走 `sync_following_updates`，查询公开和私密 `/v1/novel/follow`。单范围常规页预算为 `max_pages_per_run` 限制在 3–20 页内（未设取 6）；锚点核验正好用尽预算时可再取一页，总上限仍是 20。先写入 `following_feed_pending` 再下载，最新优先；下载预算为 `max_items_per_run`，未设取 60。分页失败不删除积压，明确鉴权失败或限流则停止后续范围和下载。
 
-这个设计来自一次生产事故:状态检查被限流熔断,只检查了 30/800 篇就中止,任务日志却仍是绿色「成功」,看不出这轮几乎什么都没查。
-
-### 状态检查的双熔断(`jobs/services.py`)
-
-`novel_status` / `series_status` / `user_status` 共用一个检查循环,两个计数器各自独立(状态不属于该类即清零):
-
-| 常量 | 值 | 触发条件 | `aborted_reason` |
-|---|---|---|---|
-| `MAX_CONSECUTIVE_UNKNOWN` | 15 | 连续 15 次状态无法判定,认定被限流 | `rate_limited` |
-| `MAX_CONSECUTIVE_MISSING` | 30 | 连续 30 次**新出现**的删除(`MISSING_STATUSES = {deleted, suspended}`),疑似限流伪装成「不存在」 | `suspicious_missing_streak` |
-
-熔断时写 error 级日志、置 `stopped=True` 并 break,未检查的条目**保持原状态**。熔断中止还会跳过救援目录重建。`unknown` 不覆盖已有状态,只刷新 `last_checked_at` 以推进轮转。
-
-两条去噪规则(2026-08-27 生产实测后加入,都在 `_process_status_items`):
-
-- **已知删除不计入 missing streak**。`build_already_missing` 在每轮开始时用 `db.get_known_missing_novel_ids()` 取一次快照;命中的条目只累加 `stats["confirmed_missing"]`,不进 `consecutive_missing`。Pixiv 再次确认一篇本来就是 `deleted` 的作品是一致结论,不是限流证据。实测两次误判都发生在 `11911679`–`11961577` 这段 2010 年连号老作品上——它们确实全被删且已入库。已知删除**不清零**新删除的连续计数,否则"每 29 个新删除插一个已知删除"就能永久绕过熔断。
-- **`MAX_CONSECUTIVE_UNKNOWN` 从 5 放宽到 15**。实测 `user_status` 每轮 193/298 个用户里只有 6 个 unknown,但其中 5 个恰好连续,于是每一轮都在同一处熔断。真限流的形态是"此后全部 unknown"(历史事故 290/290),15 连续足以捕获。
-
-### 轮转顺序必须按 `last_checked_at`
-
-三个状态检查任务的候选清单都要按 `last_checked_at` 升序(NULL 最前),这样熔断跳过的队尾下一轮自然排到最前面:
-
-| 任务 | 清单方法 |
+| 新作指标 | 判断方法 |
 |---|---|
-| `novel_status` | `db.get_novel_ids_for_status_check(limit=batch_size)` |
-| `user_status` | `db.get_users_for_status_check()` |
-| `series_status` | `db.get_series_ids_for_status_check()` |
+| `feed_pages` / `feed_history_pages` | 前者统计取回的列表页；后者只计推进历史的页，不把首页、锚点重验或回退重走当成净新增。 |
+| `feed_pending` / `feed_backlog` | 前者是数据库剩余下载条目，含延后重试；后者是列表尚未追平。两者不必同时非零。 |
+| `feed_resumed` / `feed_anchor_resets` | 成功验证旧锚点或发现锚点失配的次数。失配时保留深层进度，用前一锚点或已验证浅层重新连接。 |
+| `feed_<scope>_offset` / `feed_<scope>_recovery_offset` / `feed_<scope>_completed_at` | 分别表示保留进度、回退验证位置和追平时间。首页插入也能让 offset 变大，不能单靠它计算历史进度。 |
 
-生产事故:`user_status` 曾复用列表页的 `db.list_users()`(排序是 `status 分桶 + updated_at DESC`,与检查时间无关),顺序每轮固定,熔断一次就把队尾永久饿死——实测 105/298 个用户超过 3 天从未被检查。**不要用列表页的查询方法喂状态检查。**
+旧 `sync_following_novels()` 是兼容调用，不是三种标准入口。`following_max_novels_per_author` 不控制新作流或作者备份。main 忽略旧配置 `auto_sync_following_novels_users_limit` 和 `initial_manual_only`，保存设置时保留 YAML 中的原值。合并写作分支前需核对该分支的作者轮转调用。
 
-### 订阅系列的死系列判定(`sync_engine.py`)
+**作者历史**：`user_backup` 按 `user_backup_users_per_run` 分批（默认 5 位），整批复用登录；为续页作者留名额，同时轮转其他作者。定时每位每轮最多 2 页，成功处理完页才推进 `user_backup_page`。`user-backup <id>` 走 `user_backup:<id>` 独立单作者路径，使用 `user_backup_max_pages_per_run`（未设兜底 200），保留每 7 天重新全量校验的语义。
 
-`sync_subscribed_series` 的 `max_consecutive_fetch_failures = 5` 熔断必须先分辨"Pixiv 明确说这个系列没了"和"拿不到详情,原因不明":`_classify_series_response` 复用 `web.utils._classify_pixiv_response` 的三态判定(同一份关键词/限流词表),`missing` 记为死系列——写回 `series.status='deleted'`、累加 `stats["series_deleted"]`、**重置**连续失败计数(一个连贯的"已删除"响应恰恰证明 API 还活着),`unknown` 才计入熔断。
+- `history_enumerated` 是翻到末页，`history_verified` 是目录核验通过，`history_complete` 还要求无正文缺口。v3 游标记录有序 ID 摘要；单页可直接核验，跨页要求连续两次完整遍历摘要一致。`history_verification_pending`、`more_pages` 表示待对账或续页，旧水位不作为已核验凭据。
+- 已核验目录 30 天内免去重复全量枚举；正文缺口单独延期 7 天重试，不需要重新枚举目录。`history_missing_bodies` 是跨轮缺口，`pages_read` 是本轮列表页数；`authors_with_more_pages`、`resumed_users` 用于看续跑。每批旧正文复查最多 10 篇，和系列复查独立计数。
+- `authors_ever_enumerated`、`authors_enumerated_30d`、`authors_verified_30d`、`authors_complete_at_last_scan` 分别是曾到末页、近 30 天到末页、近 30 天核验通过、最近核验时正文齐全的作者数。分母是当前关注 `users_total`。本轮成功不代表全库已完整，更不是远端原子快照。
 
-生产事故:watchlist 里长期躺着 24 个已删系列(`944540`、`944510`、`7640606`、`16201537`…),队尾有连续 5 个以上,导致 11/11 轮追更同步都在 `series_processed: 213/214` 处被误判成 `rate_limited` 中止,队尾的真系列永远同步不到。
+### 3.3 订阅系列
 
-### 分批轮转与分页上限
+`sync/subscribed_series.py` 按 `subscribed_series_visit` 的尝试时间轮转；它不证明目录完整。`series_sync_limit` 限制本轮实际尝试的系列数，不是发生变化的系列数；`series_processed` 包含跳过的近期已删系列，`deleted_deferred` 单列且不占请求配额。`series_synced` 统计有章节写入的系列。追更名单不可用时可依本地订阅继续，但必须报告 `watchlist_unavailable`。
 
-- `NOVEL_STATUS_BATCH_SIZE = 800`:`novel_status` 每轮按 `last_checked_at` 最久优先取一批,不再单次占满整个周期把其他任务挤后。已确认 `deleted`、最近 `KNOWN_DELETED_RECHECK_DAYS = 7` 天内复查过的作品取批时就排除(名额让给后面的作品,stats 记 `deleted_recheck_deferred`),超过 7 天照常复查;待删检测的收藏候选同样跳过这些作品、不再逐本 `novel_detail`(stats 记 `skipped_known_deleted`)。`confirmed_missing` 与「已知删除不清零 missing 连击」不变。
-- `FOLLOWING_LIST_MAX_PAGES = 50`(`sync_engine.py`):关注列表枚举与作品分页上限解耦,避免 `max_pages_per_run` 把候选集截断。
-- `sync.bookmark_max_pages_per_run`:**收藏列表专用**翻页上限,留空则回落到 `max_pages_per_run`。`max_pages_per_run` 的语义是"关注作者作品列表 / 系列章节的单轮翻页上限",生产配成 2 是为了压体量;收藏复用同一个值会让每轮只看最新约 60 条就标 `truncated/incomplete`,历史收藏永远补不齐——而收藏是优先级最高的数据。解析在 `sync_engine._resolve_bookmark_max_pages`。
-- `sync.max_items_per_run` 在收藏同步里只计**真正发了详情请求、能归档**的条目:已归档跳过的不计,`content_unavailable`(作品已删或不可见,永远归档不了)也不计,但照常按 `delay_seconds_between_items` 间隔。预算只在碰到下一本**未归档**的收藏时才判定触顶,此时置 `truncated` / `incomplete` / `budget_exhausted`(日志黄色);剩下的全是已归档时不算截断。以前失效收藏占预算,攒够上限后排在后面的未归档收藏永远轮不到,而且触顶静默、日志一直绿色(审查 S8)。
-- `following_list` 成功遍历全部页后，按账号和 public/private 分别发布完整关注名单。新作同步和备份复用 36 小时内快照；冷启动或过期时刷新。不完整名单不覆盖旧快照，账号状态巡检没有完整成员名单时明确跳过，不退回整个 `users` 表。
-- 定时 `following_novels` 使用公开/私密新作流；每个范围每轮 3–20 页（根据全局页预算），先持久保存发现 ID，再按 `max_items_per_run` 下载，未设时为 60 篇。最新作品优先，已完整归档的作品不请求正文；分页失败不丢下载积压。续跑会先核对新头部与旧锚点，最终追平才推进完成水位。`feed_pages`、`feed_pending`、`feed_backlog` 分别表示列表请求、待处理条目及分页积压；手动调用继续使用作者轮转。
-- 定时 `user_backup` 每作者每次最多读取 2 页，整页成功才推进 offset。游标 v3 保留整个遍历的有序 ID 摘要，首页新增不再使续页反复回到头部。跨页作者第一次翻到底后继续一轮对账，只有连续两次完整遍历摘要一致才发布 `history_verified`；单页完整响应可以直接核验。`pages_read` 是实际列表请求数，不再输出恒为零的 `boundary_pages`。旧版本水位不能沿用为完整性证明，失败或取消不发布本轮完成标记。
+追更网页清单单独计时，相邻请求按 `min(3 秒, delay_seconds_between_pages)` 限速，支持取消。系列详情、章节和其他 App API 保留各自的请求间隔。
 
-11 月 30 日新增契约：所有清单要求明确分页字段；追更网页清单需完整页数、业务成功标记及一致总数，失败不做取消追更差集。系列章节跨轮保存已验证 ID 与续页位置，单页配额先续页再核对头部，完整前不覆盖已知目录。没有请求的本地跳过、冷却不消耗网络预算或网络等待；实际系列、章节和列表请求继续限速。已确认不可取的系列正文七天后再试，作者目录核验与正文补齐分别计数，`history_missing_bodies` 保留跨轮缺口。七天回扫是进入候选的期限，实际年龄通过 `oldest_body_check_days` 显示，不承诺七天全库覆盖。
+1. 自动追更与系列状态巡检共用 `KNOWN_DELETED_SERIES_RECHECK_DAYS = 7`。近期已确认的 `deleted` / `suspended` 暂缓；Web 或 CLI 手动追更传 `force_recheck=True`，不绕开正文失败冷却。新鲜详情确认正常或明确删除时更新状态，明确删除也会清零未知详情失败连击。连续 5 次无法取得有效详情才报 `series_detail_unavailable`，不要把它解释成已确认限流。
+2. `series_max_pages_per_run` 留空跟随全局页数。`sync/series_pages.py` 验证章节 ID、分页、数量和顺序；跨轮保留 `series_pages_v1`，必要时再核对摘要。目录未核验完整前不覆盖已知顺序；相同总数不能证明未换章。`series_pages_pending` 是正常续页；无效分页、请求失败才报 `truncated_series` 和原因。
+3. `sync/series_inventory.py` 批量读取章节归属、来源与复查年龄。完整目录可补登记缺失的 `subscribed_series` 来源；库中归属不符时重新核对详情，不凭目录强写关系。`series_membership_repairs` 统计已修复项；仍不一致的记 `series_membership_pending`，延后一天核验。
+4. 先补本轮发现的新章，再跨本轮访问的系列按最久未成功检查优先复查旧正文，每轮最多 10 篇。`body_rechecks` 是实际复查次数，`oldest_body_check_days` 是有效在追目录内旧正文的最大检查年龄。`archive_rescan_days` 只规定何时成为候选，不保证在指定天数内全库覆盖。明确不可取的章节 7 天后再试。
 
-12 月 1 日日志展示补充：定时作者备份的成功表示本轮按预算收尾。日志写“本轮作者备份”，轮转待继续单独提示；`authors_verified_30d` 是近 30 天目录核验作者数，`authors_complete_at_last_scan` 是最近核验时正文齐全的作者数，均以本轮关注人数 `users_total` 为分母，不代表远端全历史覆盖率。列表和详情在部分完成、零核验数及正文冷却期间仍显示已有覆盖证据；单次 `series_detail_errors` 只显示详情失败数，不据此推断限流或认证失效。
-- `history_enumerated` 表示本次翻到末页，`history_verified` 表示目录核验通过，`history_complete` 还要求没有不可获取作品。待对账时返回 `history_verification_pending` / `more_pages`，不会进入 30 天免扫描集合。已核验作者 30 天后再对账；仍不是 Pixiv 原子快照，持续变化的目录可保持待核验而不阻止历史向后推进。每批旧正文复查最多 10 篇，缺图只补图片。批次给续页留名额并轮转其他作者，整批共用登录。手动 `user-backup <id>` 保留每 7 天允许全量重校验的语义。
-- 收藏从公开改为私密或反向切换时，同步迁移已确认属于该作品的目录、附件路径和收藏来源。已有冲突文件或不明路径时保留原件、报告 `archive_scope_error`，继续处理同页其他作品且不发布该页完成水位；不要手工覆盖冲突文件。中断后在下次观察到该收藏时恢复。启用的 TXT/Markdown 缺失或为零字节且库内有正文时，本地补写。
-- 收藏同步和取消检测共用分页校验：列表必须存在且 ID 有效，下一页必须属于同一账号和公开/私密范围且游标前进。错误响应不当作合法空末页，取消检测在所有页可信前不修改待确认记录。已归档作品新增来源时同步刷新受影响的救援目录来源，不做全库重建。
-- 收藏和关注新作的列表、详情或正文遇到明确限流时，本轮停止，标记 `rate_limited`；不继续换范围请求，未下载的 ID 保留，不记为作品失败。作者备份遇到明确限流不推进未完成页，也不继续处理下一位作者。
-- OAuth 首登和续期对 408/429/500/502/503/504、连接失败和超时最多尝试 3 次，等待 2 秒、4 秒且支持取消。明确凭据失效及其他错误不盲目重试；任务日志只保留短原因与状态码，不保存上游 HTML 或完整异常。共享客户端最多发起一次续期，仍校验返回账号。网关故障 `auth_unavailable` 不等于 Token 失效。
-- 明确 OAuth 失败时共享客户端最多续期一次，验证账号后重试当前请求；再次失败按 `auth_failed` 结束。追更旧正文每轮最多复查 10 篇，新增、正文变化、仅元数据变化、补图分别统计。首次入库前失败的 ID 也持久退避。系列状态巡检最多 300 项，避免系列元数据迁移扩大单轮请求量。
-- `sync.following_max_novels_per_author`:**单个关注作者**每轮的同步上限,留空 = 不限。`max_items_per_run` 只在切换作者**之前**检查,单个作者内部没有任何上限,于是第一个高产作者就把整轮预算吃光——生产实测 256 个关注作者每轮只覆盖 1 个,轮完一圈要 95 天。撞到配额是跳到下一个作者,不是结束整轮。解析在 `sync_engine._resolve_following_author_quota`;整轮硬顶(`_resolve_following_run_cap`,取 配额×users_limit×1.5)只兜异常。
-- `sync.series_max_pages_per_run`:**系列章节专用**翻页上限,留空则回落到 `max_pages_per_run`。系列章节数远超单个作者的单轮作品体量,共用那个上限会把长系列永久截断,而且每轮都从 watchlist 头部重来、永远在同一页触顶:生产实测每轮 `truncated_series=2`,8 个订阅系列长期缺 76 章,高频重跑也补不齐。解析在 `sync_engine._resolve_series_max_pages`。
-- 关注作者同步按「最久未同步」优先轮转,watermark 兼容旧格式。`user_last_synced` 只在作者扫描**自然结束**时写(含配额、翻页上限、连续已存在早停);作品列表拉取失败记进同一水位的 `user_fail_streak`,连续 `FOLLOWING_AUTHOR_MAX_FAIL_STREAK = 3` 次照常写入(防止坏作者霸占队首),成功一次清零;被让位或取消的作者不写也不计数。以前扫描一开始就写,出错或被打断的作者也推后整圈。
-- 调度器从 `task_logs` 恢复上次完成时间,重启不再把所有任务推迟一整个周期;逾期任务错峰补偿。cron 任务同样补偿:`settings.cron_to_prev_run` 求最近一个已过去的槽,上次跑完(`succeeded` / `partial`)早于它就补跑一次(只补一次,不追补每个错过的槽),否则照常等下一个槽;没有历史(首次部署)不补。以前 cron 任务完全不恢复,被重启或 `./update.sh` 打断的那一轮直接丢掉,要等下一个槽。
+**多页目录复用**：仅通过 YAML 的 `sync.series_inventory_reuse_days` 设置，默认 `0` 关闭，最多 7 天。开启后仍读取系列首页。只有上次成功的多页目录未过期、没有未完成的分页、系列正常且仍在追、声明总数和首页 ID 顺序及续页游标一致、本地章节归属与正文和所需附件检查通过时，才复用后续目录。手动强制检查、缺件、首次同步、分页出错后均走完整流程。复用不会刷新完整核验时间，也不取消旧正文轮转。相同总数且仅后续页变化的换章，要等下次完整核验才会发现，排期或失败可能进一步推迟发现。
 
-## 3.6 任务优先级与让位(`web/managers.py`)
+`series_inventory_verified` 和 `series_inventory_reused` 分别统计完成核验与复用的目录数。`series_page_requests` 统计系列首页与后续页的调用，不含追更清单、单章详情和底层网络重试。
 
-所有定时任务共用一个 job 槽(`BoundedSemaphore(1)`),所以"谁先抢到槽"必须是显式规则而不是声明顺序的巧合。
+### 3.4 状态检查、熔断与退避
 
-每个 `SCHEDULER_TASK_CONFIGS` 条目带两个字段:
+三个状态任务走 `jobs/services.py:_process_status_items`，按 `last_checked_at` 最久优先（未检查优先），不复用 UI 列表排序。`novel_status` 默认一批 800 个，`series_status` 最多 300 个，`series_status_remaining` 表示仍待轮转的合格系列。近期已确认删除的小说、系列暂缓 7 天，统计 `deleted_recheck_deferred`；取消收藏检测也跳过近期已确认删除的作品，记 `skipped_known_deleted`。
 
-| 字段 | 含义 |
+`unknown` 不覆盖原状态；检查时间用于轮转，确认时间用于冷却。兼容旧记录时取 `coalesce(last_confirmed_at,last_checked_at)`，不要以一次未判定的巡检延长已有确认结论。已知删除或暂停再次命中只增加 `confirmed_missing`，既不增加也不清空新删除连击。
+
+| 条件 | 本轮处理 |
 |---|---|
-| `priority` | 1 最重要。用户口径:收藏 = P1,追更系列 = P2,其余 = P3 |
-| `preemptible` | 正在跑的它能否为更高优先级任务让位 |
+| 连续 15 个 `unknown` | 疑似限流，`aborted_reason=rate_limited`，停止检查。 |
+| 连续 30 个新出现的删除或停用 | `suspicious_missing_streak`。新判定先暂存，遇到非缺失状态或本轮正常结束才发布；被熔断或取消时，不发布仍在暂存的这一串，记 `unconfirmed_missing`。 |
+| 明确认证失败 | 状态任务可重新登录一次并重试当前项；仍失败报 `auth_failed`。上游临时不可用不是凭据失效。 |
 
-**挑选规则**(`_collect_due_tasks`):每轮收集所有已到点任务,按 `(priority, 逾期最久)` 升序排序,**只提交第一个**;跑完立刻回到循环顶部重新挑选,不再等满 30s。旧行为是按数组顺序扫描,"收藏优先"只是 `bookmarks` 恰好排在数组第一位。
+收藏、关注新作、系列和作者备份遇到明确限流时应退出本轮，不把账号级故障累计为作品失败。普通作品抓取连续失败 3 次后冷却 3 天，首次入库前的 ID 也持久退避；成功后清零。明确不可取的 `content_unavailable` 与普通失败分开，维护页或未知错误不能当作作品已删除。
 
-**退避分级**(`scheduler_retry_seconds`):槽被占用导致 submit 失败时,P1 退避 60s、P2 退避 120s、P3 沿用 `SCHEDULER_SUBMIT_RETRY_SECONDS = 300s`。
+## 3.5 partial 终态与分批轮转
 
-**让位**(`_run_and_watch_for_preemption`):可让位任务不再同步阻塞调度线程,而是丢到 `auto-sync-<task>` 线程跑,主线程每 `SCHEDULER_PREEMPT_POLL_SECONDS = 5s` 轮询"有没有更高优先级的任务到点"。命中且护栏允许时,`_request_yield` 先往 job 日志里写一条 warning 说明原因(`_run_shared_web_job` 在任务终结后才把内存日志刷进 `task_logs`,所以这条说明会跟着落库,运维不会看到一条无缘无故的"已取消"),再调 `cancel_task`。被让位的任务走的是既有协作式取消路径,`task_logs` 记 `cancelled`。
+`jobs/outcome.py:task_outcome` 是 Web 持久日志和 CLI 共用的结果判定。**`partial` 不是 `JobStatus` 的第四个终态**。先处理 `FAILED` / `CANCELLED`；只有正常收尾才按以下顺序检查外层统计：
 
-`preemptible=True` 只给可恢复的任务：关注作品、三个状态检查、作者备份、偏好增量分析。追更仍不让位，按专用 `subscribed_series_visit` 的访问时间排序；它表示尝试过，不代表章节完整。状态检查继续使用 `series.last_checked_at`，两者互不推进。推荐生成仍保持原子发布。
+1. `aborted_reason`、`truncated`、`failed`、`failed_users`、`failed_assets`、`partial_result` 任一非空或非零，结果为 `partial`。即使同时存在 `rotation_pending` 也不例外。
+2. 仅有 `incomplete` 且没有 `rotation_pending`，结果为 `partial`。
+3. 其余为 `succeeded`。计划内分批的 `incomplete + rotation_pending`、`remaining`、`users_remaining` 或单独的 `budget_exhausted` 不代表错误。统计嵌套在子任务时，调用方须将真正的失败原因提升到外层。
 
-**护栏**(`_may_preempt`),防止 P1 频繁到点把长任务永久饿死:
+例如定时备份还有下一页可以算本轮成功；同样的轮次只要有一篇下载失败，就要显示“部分完成”。推荐达到正常请求预算可发布已有候选；有部分查询或候选异常时须报告 `search_errors`。
 
-| 常量 | 值 | 作用 |
-|---|---|---|
-| `SCHEDULER_PREEMPT_COOLDOWN_SECONDS` | 6h | 刚让过位的任务在冷却期内必须能跑完 |
-| `SCHEDULER_MAX_CONSECUTIVE_PREEMPTIONS` | 2 | 连续被让位到上限后强制跑完一整轮 |
-| `SCHEDULER_PREEMPT_RETRY_SECONDS` | 600s | 让位后短退避续跑,而不是顺延整个周期(否则一让位等于跳过一轮) |
+## 3.6 任务优先级与让位（`web/managers.py`）
 
-让位标记是一次性的(`_consume_preemption_flag`),且只在 `submitted=True` 时消费——否则"反复提交失败"会悄悄把连续让位计数清零绕过护栏。任务完整跑完一轮时同一个方法负责清零计数。
+`_collect_due_tasks` 按优先级、逾期时长、任务名排序，每次只取队首。P1 收藏，P2 追更，其他注册的定时任务 P3；等待中的作品分析和个人画像为 P4。槽被占用导致**提交失败**时，P1 / P2 / P3 分别延后 60 / 120 / 300 秒再试，和任务已执行后的业务错误分开处理。
 
-**两道护栏的关系(审查 2026-10-28)**:让位后的续跑排在 600 s 后(`SCHEDULER_PREEMPT_RETRY_SECONDS`),必然落在 6 小时冷却期(`SCHEDULER_PREEMPT_COOLDOWN_SECONDS`)之内,所以续跑那一轮 `_may_preempt` 一定返回 False、一定能跑完,跑完即把连续让位计数清零。日常起作用的是冷却期;`SCHEDULER_MAX_CONSECUTIVE_PREEMPTIONS = 2` 只在续跑开始时冷却期已经过去才可能被用到:续跑那一轮本身跑了接近 6 小时以上,或者槽一直被占、续跑拖到 6 小时后才开始。两者都保留,行为不变;改这三个常量时要一起看,`tests/test_preemption_guardrails.py` 钉住了「续跑落在冷却期内」这个前提。
+`preemptible=True` 仅用于可恢复任务：关注新作、三类状态检查、作者备份、统计偏好增量分析。调度线程每 5 秒检查是否有更高优先级任务到点。允许让位时，经 `_request_yield` 走协作取消，日志为 `cancelled`，600 秒后尝试续跑。追更虽有断点，仍不让位；推荐保持整批发布。
+
+`_may_preempt` 同时检查 6 小时冷却和最多连续 2 次让位。正常续跑通常落在冷却内，不会一启动又被取消。让位标记仅在已经提交后消费，不能让提交失败清零连续计数。修改阈值要同时检查 `tests/test_preemption_guardrails.py`。
+
+**两道护栏的关系**
+
+`SCHEDULER_PREEMPT_RETRY_SECONDS`（600 秒）小于 `SCHEDULER_PREEMPT_COOLDOWN_SECONDS`（6 小时），因此让位后第一次恢复会先经过冷却检查，正常不会立刻再次让位。`SCHEDULER_MAX_CONSECUTIVE_PREEMPTIONS` 限制冷却期过去后仍连续被让位的任务。调整其中一项时须同时复核另两项及该用例。
+
+首次真正启用调度时，从近 7 天每类最多 50 条自动任务日志查找最近的 `succeeded` 或 `partial` 完成时间。间隔任务按完成时间加间隔恢复；cron 任务对比最近一个已过时刻，错过多个时刻也只补一次。无历史不补跑。逾期任务先留 60 秒启动宽限，再每隔 60 秒错峰；实际执行仍由优先级和槽占用决定。
 
 ## 4. 新增 task_type 的步骤
 
-以字符串 `"my_task"` 为例:
+1. 在 `jobs/services.py` 或领域模块实现任务，接收 `settings`、`reporter`、`stop_requested` 和必要的 `params` / `claim_finalization`。明确区分取消、真实失败和计划内轮转。
+2. 在 `jobs/tasks.py:execute_task` 注册分派；Web 专属业务任务另走 `run_web_task`。在 `jobs/registry.py:TASKS` 声明标签、别名、优先级和可让位性；确认 `web/utils.py:_job_spec`、`_scheduler_job_spec` 的类型与任务名一致。
+3. 按需接入 CLI、Web 协调器或定时器。定时设置须同步修改 `SyncSettings`、`load_settings`、`SettingsManager` 的保存与分区、示例配置和前端设置页。涉及接口时更新 [API 契约](frontend-api-contract.md) 和 [页面说明](frontend-pages.md)。
+4. 补充回归：正常收尾、中途取消、终态发布互斥、跨轮恢复、错误上提、手动和定时入口差异。先运行相关文件，再跑全套：
 
-1. **实现任务函数**:签名接收 `settings` 与从 context 取出的 `reporter` / `stop_requested`(必要时 `claim_finalization`、`params`),返回 stats dict。放在 `jobs/services.py` 或独立模块,遵循函数内延迟 import 约定。
-2. **注册分派**:在 `jobs/tasks.py:execute_task` 中加一个 `if task_type == "my_task":` 分支(未注册的 task_type 会抛 `RuntimeError("Unsupported task type for CLI execution: ...")`)。
-3. **注册元数据**:在 `jobs/registry.py:TASKS` 加 `TaskDefinition`，统一提供任务/调度标签、别名、优先级及可让位属性；`jobs/tasks.py` 与 `web/managers.py` 消费其生成的兼容字典。
-4. **接入触发源**(按需):
-   - CLI:在 `cli.py` 的参数解析 / `build_job_spec_from_args` 中允许该 task_type;
-   - Web:在 `webapp.py` 相应路由里用 `_submit_shared_job` 提交;
-   - Scheduler:在上述 `TaskDefinition` 填写 `scheduler_name`、`setting_prefix`、`priority` 与 `preemptible`，并在 `SyncSettings` / `SettingsManager.save_sync_settings` 补 `auto_sync_my_task_{enabled,interval_hours,cron}` 三件套。`preemptible=True` 只给能从水位续跑的任务。别名表由注册表生成，`web/utils.py:_scheduler_job_spec` 应与其保持相同映射。
-   - 加完后跑 `pytest tests/test_scheduler_priority.py -k registered`:那里的 `EXPECTED_SCHEDULER_TASKS` 会先红,提示上面 2/3 步和 `_job_spec` 分支是否真的都补了。
-5. **同步前端契约**:更新 `docs/frontend-api-contract.md`(以及涉及页面时的 `docs/frontend-pages.md`),让前端知道新的 task_type 字符串与标签;若响应结构变化,同步模板中的 Vue 代码。
-6. **测试**:参照 `tests/test_jobs_runner.py` 等,依赖 conftest 的 tmp 路径 fixture;验证正常完成、取消(`stop_requested` 生效)、stats 合并。
+```bash
+python -m pytest -q tests/test_jobs_runner.py tests/test_jobs_tasks.py tests/test_scheduler_priority.py
+python -m pytest -q tests/test_cron_validation.py tests/test_preemption_guardrails.py tests/test_recommendation_scheduling.py
+python -m pytest -q tests/test_bookmark_sweep.py tests/test_following_updates.py tests/test_series_inventory.py
+python -m compileall -q src
+python -m pytest -q
+```
 
-## 5. auto_sync 配置矩阵(interval-hours vs cron)
+## 5. auto_sync 配置矩阵（interval-hours 与 cron）
 
-2026-10-08：当前 main 已移除 `_simple_cron_next_run` 简化 cron 解析器；缺少 croniter 或解析异常时 `cron_to_next_run` 返回 None。调度器原有的 interval 回落仍保留，不能把“移除简单解析器”理解为取消 interval 调度。
+普通定时任务要求 `sync.auto_sync_enabled` 和任务自己的 `*_enabled` 同时开启。时区由 `auto_sync_timezone` 决定，未配置为 `UTC`。非空 cron 优先，留空使用 `*_interval_hours`；设置 API 拒绝非法时区和非空非法 cron。手改 YAML 绕过校验后，无效时区回退 UTC，cron 无法计算时回退间隔。更改设置后由 `refresh_changed_schedules` 重算受影响的计划。
 
-规则(见 `web/managers.py:_run_scheduler_loop` 与 `settings.py:cron_to_next_run`):
+### 5.1 代码默认值和任务元数据
 
-- 全局开关 `auto_sync_enabled`(默认 False)+ 每任务 `*_enabled` 同时为真才调度。
-- 每个任务同时有 `*_interval_hours` 与 `*_cron` 两个旋钮;**cron 非空则优先**,`cron_to_next_run(cron, now, auto_sync_timezone)` 计算下次时间(解析失败回落到 interval)。cron 在 `auto_sync_timezone`(默认 `"UTC"`)时区求值;`SettingsManager.save_sync_settings` 保存时会校验 cron 合法性。
-- env 变量始终覆盖 YAML(`load_settings` 语义)。
+`jobs/registry.py:TASKS` 生成 `JOB_LABELS`、`TASK_LABELS`、`SCHEDULER_TASK_CONFIGS`、`SCHEDULER_TASK_TYPE_ALIASES`。表中是**没有相应配置键时**的默认值；全局开关默认关闭。修改默认值时同时检查 `SyncSettings`、`load_settings` 和 Web 保存回落值，不能把示例时刻写成代码默认值。
 
-`SyncSettings` 中各任务的**代码默认值**(priority / preemptible 见 3.6;生产实际排布见 5.2,与这里的默认值不同):
+| 调度名 | P | 可让位 | 单项开关 | 间隔（小时） | cron 默认 |
+|---|---|---|---|---|---|
+| `bookmarks` | 1 | 否 | 开 | 6 | 空 |
+| `subscribed_series` | 2 | 否 | 开 | 6 | 空 |
+| `following_list` | 3 | 否 | 开 | 24 | 空 |
+| `following_novels` | 3 | 是 | 开 | 6 | 空 |
+| `user_status` | 3 | 是 | 开 | 6 | 空 |
+| `novel_status` | 3 | 是 | 开 | 6 | 空 |
+| `series_status` | 3 | 是 | 开 | 6 | 空 |
+| `user_backup` | 3 | 是 | 关 | 24 | 空 |
+| `pending_deletion_detection` | 3 | 否 | 开 | 12 | 空 |
+| `preference_analyze` | 3 | 是 | 关 | 12 | `15 7,19 * * *` |
+| `recommendation_run` | 3 | 否 | 关 | 24 | `0 11 * * *` |
 
-| 任务(scheduler name) | P | 可让位 | enabled 默认 | interval_hours 默认 | cron 默认 | 附加字段 |
-|---|---|---|---|---|---|---|
-| bookmarks | 1 | ✗ | True | 6 | "" | `bookmark_max_pages_per_run`(留空跟随 `max_pages_per_run`) |
-| subscribed_series | 2 | ✗ | True | 6 | "" | `series_max_pages_per_run`(留空跟随 `max_pages_per_run`) |
-| following_list | 3 | ✗ | True | 24 | "" | |
-| following_novels | 3 | ✓ | True | 6 | "" | 新作流页预算与 `max_items_per_run`；作者人数/单作者配额仅用于手动扫描 |
-| user_status | 3 | ✓ | True | 6 | "" | 已知受限用户按 `users.restricted_streak` 降频(≥3 轮判不出状态 → 每 7 天才巡检一次) |
-| novel_status | 3 | ✓ | True | 6 | "" | 批大小是代码常量 `NOVEL_STATUS_BATCH_SIZE`（800），不是设置页字段 |
-| series_status | 3 | ✓ | True | 6 | "" | |
-| user_backup | 3 | ✓ | False | 24 | "" | `user_backup_users_per_run` 默认 5；手动分页兜底 200，定时每人最多 2 页并续跑 |
-| pending_deletion_detection(设置字段名为 `auto_sync_pending_detection_*`) | 3 | ✗ | True | 12 | "" | |
-| preference_analyze | 3 | ✓ | False | 12 | `"15 7,19 * * *"` | `preference_analyze_batch_size`(默认 200);scheduler 提交时强制 `max_batches=1` |
-| recommendation_run | 3 | ✗ | False | 24 | `"0 11 * * *"` | 待阅读推荐达到 200 时自动跳过搜索，手动不受限；生成需有默认画像 |
-
-表格顺序即 `SCHEDULER_TASK_CONFIGS` 的声明顺序(已按优先级排列),该顺序同时决定重启后逾期任务的错峰补偿次序。
-
-注意:`preference_analyze` 与 `recommendation_run` 是唯二自带默认 cron 的任务(其余默认走 interval),因为这两个都会持续占用那个唯一的 job 槽,却都不是"越勤越好":前者是纯本地计算、生产从未真正跑过,每 30 分钟一次只会挤同步任务;后者每轮最多发 20 条 Pixiv 检索,是唯一额外吃搜索配额的任务。改这两个默认值时,`settings.py` 的 dataclass 默认、`load_settings` 的回落值、`SettingsManager.save_sync_settings` 的 `_save_cron`/`_save_int` 回落值**三处**要一起改——只改前两处的话,"什么都没改就点保存"会把 cron 写成空串,任务悄悄退回按 interval 跑(`tests/test_cron_validation.py` 有防漂断言)。
-
-`preference_analyze` 手动触发(web 按钮)默认 `max_batches=10`(≈2000 篇),定时触发每轮只跑 1 批。
-
-`recommendation_run` 默认关闭:它会消耗 Pixiv 搜索配额,且必须先有默认偏好画像。启用后仍与其他同步任务共用同一个 JobManager,天然互斥,不会和收藏同步并行抢配额。手动入口 `POST /api/dashboard/recommendations/run` 保持不变。
-
-### 5.1 任务元数据统一来源
-
-`jobs/registry.py:TASKS` 同时生成 `JOB_LABELS`、`TASK_LABELS`、`SCHEDULER_TASK_CONFIGS` 和 `SCHEDULER_TASK_TYPE_ALIASES`。原调用位置继续导入这些值，新增任务只在注册表声明标签与调度属性，避免手动与定时日志显示不一致。分派实现、设置字段及 `JobType` 映射仍按 §4 补齐，并运行注册完整性回归。
-
-同理,`web/utils.py:_job_spec` 里若没有对应 task_type 的分支,JobSpec 会静默落到 `JobType.SYNC`,任务统计归错类。这一条以及"四处注册表是否齐全"由 `tests/test_scheduler_priority.py::test_every_scheduler_task_is_registered_in_all_three_tables` / `::test_scheduler_tasks_map_to_their_own_job_type` 锁住:新增定时任务时那里的 `EXPECTED_SCHEDULER_TASKS` 会先红,提示按本文 §4 把四处补齐。
+`bookmarks`、`following_list` 的实际任务字符串分别为 `bookmark`、`following_users`；取消检测使用 `auto_sync_pending_detection_*` 设置。查询历史日志时要用归一化的任务名。
 
 ### 5.2 示例 cron 与调度核对
 
-代码默认值与配置示例不同。下面是 `config/config.yaml.example` 的排布，时区 `Asia/Seoul`；实际机器使用的时区、开关和预算必须读取自己的配置，不能由示例推断生产状态。
+[示例配置](../config/config.yaml.example) 使用 `Asia/Seoul`（KST）。它是建议排布，**不是生产运行记录**。全局开关默认关闭，作者备份、偏好分析和推荐还需开启各自的单项开关。
 
-| 任务 | P | cron | 频率 |
-|---|---|---|---|
-| bookmarks | 1 | `"20 0,4,8,12,16,20 * * *"` | 6 次/天 |
-| subscribed_series | 2 | `"40 1,13 * * *"` | 2 次/天 |
-| following_list | 3 | `"30 10 * * *"` | 1 次/天 |
-| following_novels | 3 | `"0 3,9,15,21 * * *"` | 4 次/天 |
-| user_status | 3 | `"30 6 */2 * *"` | 按日字段步进 |
-| novel_status | 3 | `"0 5,17 * * *"` | 2 次/天 |
-| series_status | 3 | `"30 18 */2 * *"` | 按日字段步进 |
-| user_backup | 3 | `"30 2 */3 * *"` | 按日字段步进，默认关闭 |
-| pending_deletion_detection | 3 | `"30 12 * * *"` | 1 次/天 |
-| preference_analyze | 3 | `"15 7,19 * * *"` | 2 次/天，默认关闭 |
-| recommendation_run | 3 | `"0 11 * * *"` | 1 次/天，默认关闭 |
+| 任务 | 示例 cron | 计划时刻（KST） |
+|---|---|---|
+| `bookmarks` | `20 0,4,8,12,16,20 * * *` | 每 4 小时的第 20 分钟 |
+| `subscribed_series` | `40 1,13 * * *` | 01:40、13:40 |
+| `following_list` | `30 10 * * *` | 10:30 |
+| `following_novels` | `0 3,9,15,21 * * *` | 03:00、09:00、15:00、21:00 |
+| `user_status` | `30 6 */2 * *` | 按日字段步进，06:30 |
+| `novel_status` | `0 5,17 * * *` | 05:00、17:00 |
+| `series_status` | `30 18 */2 * *` | 按日字段步进，18:30 |
+| `user_backup` | `20 3 * * *` | 每天 03:20，最多 5 位作者 |
+| `pending_deletion_detection` | `30 12 * * *` | 12:30 |
+| `preference_analyze` | `15 7 * * *` | 每天 07:15，一批 |
+| `recommendation_run` | `0 11 * * *` | 每天 11:00 |
 
-`*/2`、`*/3` 是每月日字段步进，不保证跨月保持精确 48/72 小时。单轮耗时取决于书库规模、变化量、请求预算和上游响应，不沿用历史测量数字作保证。
+`*/2` 是每月日字段步进，不保证跨月精确相隔 48 小时。计划时刻不是开始或完成承诺。实际延迟需结合 `selected by priority`、`submit failed`、`yielded` 等日志查看。核对示例可运行 `python -m pytest -q tests/test_cron_validation.py`，核对部署则使用其实际时区和配置预览下次执行时间。
 
-排布约束:
+### 5.3 偏好分析、关键词清洗与定时推荐
 
-1. P1 收藏每天 6 次均匀分布,任何时刻最多等 4 小时。
-2. 长任务(`following_novels`、`novel_status`)避开收藏时刻 ±30 分钟,减少无谓让位。
-3. 状态检查轮转覆盖与用户取消收藏/追更检测是不同任务，调整频率时分别核对覆盖周期。
-4. 定时 `following_novels` 看新作流是否追平及下载积压；作者历史覆盖另看备份枚举完成记录，不能从单轮成功推断全库完整。
-5. `subscribed_series` 按独立访问水位轮转，未知错误保留熔断但不直接判定限流；注册表保持 `preemptible=False`。
+`preference_analyze` 定时每次只跑 1 批，批大小默认 200。传统统计增量累积；`mode=current_archive` 在独立临时库重算，完成后原子发布。默认画像在分析期间被修改时拒绝覆盖。作品分析和个人画像学习有各自的业务存储，不会被统计重算覆盖。
 
-设置 API 拒绝非法时区和非空非法 cron；直接编辑 YAML 绕过该校验时，调度计算失败会回落到 interval。改完必须逐条验算下次时刻：
+`ai/keyword_cache.py:refresh_keywords` 是统计画像中的**可选步骤**，不是独立 cron。至多取前 80 个关键词和 40 个标签。配置签名相同且输入相同或变化很小，7 天内复用成功结果；同一输入和配置失败后退避 6 小时。失败或未配置时优先沿用已有精炼词，没有则使用本地统计词。重置或统计范围变化不套用旧缓存。查看 `keyword_clean_status`、`keyword_clean_ms`、`keyword_clean_count`，不要把缓存命中或未启用当成一次模型调用。
 
-```bash
-python -c "
-from pixiv_novel_sync.settings import load_settings, cron_to_next_run
-from datetime import datetime
-s = load_settings('config/config.yaml', None); tz = s.sync.auto_sync_timezone
-for attr in sorted(dir(s.sync)):
-    if attr.endswith('_cron') and getattr(s.sync, attr):
-        e = getattr(s.sync, attr); nxt = cron_to_next_run(e, None, tz)
-        assert nxt is not None, attr
-        print(f'{attr:48s} {e:26s} -> {datetime.fromtimestamp(nxt)}')
-"
-```
+`recommendation_run` 定时任务先检查默认画像，归档超过 14 天无反馈的未读推荐。剩余待阅读达到 200 时，返回 `skipped_reason=recommendation_backlog`，不搜索。否则轮换查询，每轮最多 8 条查询、24 次计入预算的请求、600 秒运行预算，最多新增 `min(40, 200 - backlog)` 条。预算在任务边界检查，并不强杀正在进行的请求。Web 手动推荐不使用这套定时库存和预算限制。
 
-`tests/test_cron_validation.py` 把这 11 条表达式在 `Asia/Seoul` 下的下次运行时刻与每天触发次数都钉死了,改排布时那里要同步更新。
+仅定时推荐跨轮复用同账号的系列字数。完整取完目录、章节数与声明一致且每章字数有效时，统计随推荐结果在同一事务发布，36 小时内有效，所有账号合计最多保留 512 个系列。手动推荐实时查询。`network_requests` 包括搜索和系列翻页的尝试，`series_cache_hits` 计跨轮命中；`search_ms`、`series_ms`、`score_ms`、`publish_ms` 分别记录搜索、系列统计、评分和发布阶段的毫秒数，合计不等于整轮墙钟时间。
 
-`selected by priority`、`submit failed`、`yielded` 需结合当前队列和失败原因判断。出现让位日志本身不代表故障，不能用旧部署日志推断现行优先级从未触发。
+没有可搜索词时记 `no_search_queries`。查询或候选部分失败时保留可用结果并标记 `partial`；全部已执行查询均失败则任务失败。发布前领取 `FinalizationClaim`，在事务中再次校验画像、屏蔽和学习依据，结果与推荐轮次终态一起写入。取消或发布失败不写本轮新条目。
+
+### 5.4 上线后的自然轮次验收
+
+在安装好项目的源码目录中运行 `python scripts/summarize_task_logs.py /path/to/redacted-library.db --days 14`，可汇总已有 SQLite 副本的自动任务记录。窗口按 UTC 计算，支持 1 至 90 天。脚本通过只读连接查询 `task_logs`，过滤手动执行和未注册任务，不查询日志正文、账号或小说内容。
+
+`runs` 为记录数，`status_counts` 保留日志终态。`runs_without_action` 单列明确跳过或推荐因库存、无检索词而未检索的轮次，已经包含在记录数中。偏好分析复用关键词不会算作整轮跳过。`last_stats` 只显示最近一条记录中的已知指标，`invalid_stats` 记录非空但无法解析为对象的次数。没有记录时，运行数为零，最近时间和平均耗时为空。日志的实际保留期会限制可统计范围。
+
+`runs_with_backlog` 按轮计算有待处理量、库存或历史积压的记录。`runs_with_rotation_pending` 只计明确标记 `rotation_pending` 的记录。两者可重叠，正常轮转也会有剩余量。取消检测的 `bookmark` 和 `series` 分开保留计数，`total_checked` 指差集候选数。无候选时仍可能读取了完整远端清单。
+
+记录当前配置的时区、下次执行时间与实际开始时间。提交前任务槽被占用时没有新任务记录，需对照服务日志和前一任务的结束时间。先看是否等待任务槽、让位或恢复，再对比相同范围内的工作量、耗时与失败原因。按既定排期观察，不为验收强制全量重跑。
+
+| 调度任务 | 观察什么 | 发现异常时先核对什么 |
+| --- | --- | --- |
+| `bookmarks` | 公开、私密收藏各自的断点和本地缺件修复 | 某一范围长期无进展时，核对共享预算、起始范围轮换及失败页 |
+| `subscribed_series` | 新章入库、`deleted_deferred`、`series_page_requests` 与旧章复查 | 先区分清单不可用、续页和正文缺口。目录复用默认关闭，开启后另看 `series_inventory_reused` |
+| `following_list` | 公开和私密名单是否均完成刷新 | 刷新失败时核对上次完整快照时间，避免将缺页误判为取消关注 |
+| `following_novels` | `feed_history_pages`、`feed_backlog` 和 `feed_pending` | 历史仍积压但下载队列已空时，看锚点回退与有效续页情况 |
+| `user_status` | 可用关注名单、实际检查人数与未判定结果 | 缺少可信名单时检查 `following_snapshot_unavailable`，不要扩大到全库用户 |
+| `novel_status` | 最久未查作品的轮转、暂缓数与新删除连续段 | 区分近期已确认删除、未知结果和真实请求失败 |
+| `series_status` | `series_status_remaining`、`deleted_recheck_deferred` | 核对状态确认时间，避免把暂缓复查当作遗漏 |
+| `user_backup` | `authors_verified_30d`、`users_total`、`history_missing_bodies` | 翻到末页后仍需核对摘要与正文。多页作者另看 `resumed_users` |
+| `pending_deletion_detection` | 失败页、重新出现的作品及待处理数 | 残缺清单不得新增差集候选。人工操作前核对保留与删除数，预览过期就重新读取 |
+| `preference_analyze` | 新增样本、`keyword_clean_status`、`keyword_clean_ms` | 区分未启用、缓存命中、失败退避和模型实际耗时 |
+| `recommendation_run` | `expired_items`、`backlog`、`network_requests`、`saved` 与反馈 | 先看是否触发库存门槛和预算，再看搜索、系列统计、评分和发布各阶段耗时 |

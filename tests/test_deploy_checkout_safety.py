@@ -27,6 +27,78 @@ def git(cwd, *args):
     return result.stdout.strip()
 
 
+@pytest.fixture
+def installation(tmp_path):
+    checkout = tmp_path / "pixiv-novel-sync"
+    (checkout / "config").mkdir(parents=True)
+    (checkout / ".env").write_text("old-env", encoding="utf-8")
+    (checkout / "config/config.yaml").write_text("old-config", encoding="utf-8")
+    (checkout / "config/config.yaml.example").write_text("defaults", encoding="utf-8")
+    return checkout
+
+
+def run_backup_stages(installation, *, before="", database=":", update=":"):
+    script = (ROOT / "update.sh").read_text(encoding="utf-8")
+    backup = script[:script.index('UPDATE_BRANCH="$(git symbolic-ref')]
+    snapshot = next(line for line in backup.splitlines() if 'backup-db "$BACKUP_DIR/library.db"' in line)
+    restore = script[script.index("# 5. 恢复配置"):script.index("# 更新 Nginx 配置")]
+    block = "\n".join([before, backup.replace(snapshot, database), update, restore])
+    return subprocess.run(
+        [bash_path(), "--noprofile", "--norc", "-c", block], cwd=installation.parent,
+        env={**os.environ, "HOME": installation.parent.as_posix()},
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_update_preserves_live_edits_and_recovers_only_missing_config(installation, failed):
+    result = run_backup_stages(
+        installation,
+        update='printf new-env > .env\nmv config/config.yaml config/previous.yaml\n' + ("false" if failed else ":"),
+    )
+    assert result.returncode == int(failed), result.stderr
+    backup, = (installation / ".backup").iterdir()
+    assert (backup / ".env").read_text() == "old-env"
+    assert (backup / "config.yaml").read_text() == "old-config"
+    assert (installation / ".env").read_text() == "new-env"
+    assert (installation / "config/config.yaml").read_text() == "old-config"
+
+
+def test_incomplete_configuration_backup_never_replaces_live_files(installation):
+    result = run_backup_stages(
+        installation,
+        before='cp() { printf partial > "$2"; return 1; }',
+        database="touch snapshot-started",
+    )
+    assert result.returncode != 0
+    assert not (installation / "snapshot-started").exists()
+    backup, = (installation / ".backup").iterdir()
+    assert not list(backup.iterdir())
+    assert (installation / ".env").read_text() == "old-env"
+    assert (installation / "config/config.yaml").read_text() == "old-config"
+
+
+def test_failed_database_snapshot_stops_update_and_preserves_live_config(installation):
+    result = run_backup_stages(
+        installation,
+        database="printf new-config > config/config.yaml\nfalse",
+        update="touch update-started",
+    )
+    assert result.returncode != 0
+    assert not (installation / "update-started").exists()
+    assert (installation / "config/config.yaml").read_text() == "new-config"
+
+
+def test_updates_in_same_second_keep_distinct_snapshots(installation):
+    before = "date() { printf 20261214_070000; }"
+    first = run_backup_stages(installation, before=before)
+    assert first.returncode == 0, first.stderr
+    (installation / ".env").write_text("new-env", encoding="utf-8")
+    second = run_backup_stages(installation, before=before)
+    assert second.returncode == 0, second.stderr
+    assert sorted(path.read_text() for path in (installation / ".backup").glob("*/.env")) == ["new-env", "old-env"]
+
+
 @pytest.mark.parametrize("script", ["deploy.sh", "update.sh"])
 @pytest.mark.parametrize("state", ["clean", "dirty", "staged", "diverged"])
 def test_update_keeps_writing_branch_and_never_discards_changes(tmp_path, script, state):

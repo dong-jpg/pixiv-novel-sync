@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Self-hosted Pixiv novel library with incremental sync, private archives, mobile reading, EPUB export, rescue userscript and optional AI preference analysis"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
 authors = [
   { name = "dong-jpg" }
 ]
@@ -18,9 +19,8 @@ dependencies = [
   "requests>=2.32.3",
   "urllib3>=2.0,<3",
   "cryptography>=42",
-  "Flask>=3.0.3",
+  "Flask>=3.1.0",
   "waitress>=3.0.0",
-  "playwright>=1.48.0",
   "croniter>=2.0.0",
   "ebooklib>=0.18",
 ]
@@ -31,7 +31,8 @@ Issues = "https://github.com/dong-jpg/pixiv-novel-sync/issues"
 Documentation = "https://github.com/dong-jpg/pixiv-novel-sync/blob/main/docs/INDEX.md"
 
 [project.optional-dependencies]
-test = ["pytest>=8.0"]
+browser = ["playwright>=1.48.0"]
+test = ["pytest>=8.0", "playwright>=1.48.0"]
 
 [project.scripts]
 pixiv-novel-sync = "pixiv_novel_sync.cli:main"

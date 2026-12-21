@@ -16,6 +16,20 @@ test('opaque choice identity keeps provider IDs and slash-containing keys distin
   assert.notEqual(S.optionKey(option()), S.optionKey(option({provider_id: 8})));
   assert.equal(JSON.parse(S.optionKey(option()))[2], 'org/model/v1');
 });
+
+test('model pool helpers preserve order, deduplicate, break cycles and enforce depth', () => {
+  const pools = [
+    {id: 1, fallback_pool_id: 2, members: [{provider_id: 17, model_key: 'same'}, {provider_id: 17, model_key: 'same'}]},
+    {id: 2, fallback_pool_id: 1, members: [{provider_id: 18, model_key: 'second', enabled: false},
+      {provider_id: 19, model_key: 'second', enabled: true}]},
+  ];
+  assert.deepEqual(S.poolRoute(pools[0], pools), pools);
+  assert.equal(S.poolProviderSummary(pools[0], pools, id => `P${id}`), 'P17、P18、P19');
+  assert.equal(S.poolCandidateCount(pools[0], pools), 2);
+  const longRoute = Array.from({length: 12}, (_, index) => ({id: index + 1,
+    fallback_pool_id: index + 1 < 12 ? index + 2 : null, members: []}));
+  assert.equal(S.poolRoute(longRoute[0], longRoute).length, 8);
+});
 test('unavailable current choice survives refresh and filtering without replacement', () => {
   const current = option({availability: 'unavailable', reason: 'not in catalogue'});
   const other = option({provider_id: 8, provider_model_id: 40});
@@ -311,6 +325,119 @@ const sse = blocks => ({ok: true, status: 200, body: {getReader() {
   let sent = false;
   return {read: async () => sent ? {done: true} : (sent = true, {done: false, value: new TextEncoder().encode(blocks)}), cancel: async () => {}};
 }}});
+test('cron preview rejects late replies and invalidated clocks', async () => {
+  const page = mount('dashboard_settings_sync.html');
+  const task = page.state.schedulerTasks[0];
+  page.state.settings.value = {auto_sync_timezone: 'UTC', [task.cronKey]: '0 1 * * *'};
+  const held = later();
+  page.replyWith(() => held.promise);
+  const old = page.state.previewCron(task);
+  page.state.settings.value[task.cronKey] = '0 2 * * *';
+  page.replyWith(() => envelope({valid: true, runs_per_day: 1}));
+  await page.state.previewCron(task);
+  held.resolve(envelope({valid: false}));
+  await old;
+  assert.equal(page.state.cronPreview(task).valid, true);
+  const next = page.state.previewCron(task);
+  page.state.clearCronPreviews();
+  await next;
+  assert.deepEqual(plain(page.state.cronPreview(task)), {});
+});
+
+test('system settings: a lost save receipt blocks repeat writes', async () => {
+  const page = mount('dashboard_settings_system.html');
+  page.state.settings.value = {pending_deletion_cleanup_confirmed_days: 5, task_log_retention_days: 20};
+  page.replyWith(() => Promise.reject(new Error('offline')));
+  await page.state.saveSettings();
+  await page.state.saveSettings();
+  assert.equal(page.calls.length, 1);
+  assert.match(page.state.saveMessage.value, /未确认/);
+});
+
+test('token: a lost receipt requires an explicit status check before another rotation', async () => {
+  const page = mount('dashboard_settings_system.html');
+  page.window.confirm = () => true;
+  const held = later();
+  page.replyWith(() => held.promise);
+  const first = page.state.rotateRescueToken();
+  await page.state.rotateRescueToken();
+  held.resolve(envelope({}));
+  await first;
+  await page.state.rotateRescueToken();
+  assert.equal(page.calls.length, 1);
+  assert.match(page.state.rescueTokenMessage.value, /未确认/);
+  page.replyWith(() => envelope({configured: true, token_prefix: 'synthetic'}));
+  await page.state.loadRescueTokenStatus();
+  assert.equal(page.state.rescueTokenUnconfirmed.value, false);
+  assert.equal(page.calls.at(-1).method, 'GET');
+});
+
+test('Agent draft guards editor switches and unload until discarded', async () => {
+  const page = mount('dashboard_settings_agents.html');
+  await page.state.editAgent({id: 1, name: 'one'});
+  page.state.agentForm.name = 'draft';
+  page.triggerWatches();
+  assert.equal(page.listeners.get('beforeunload').size, 1);
+  await page.state.editAgent({id: 2, name: 'two'});
+  assert.equal(page.state.agentForm.name, 'draft');
+  page.window.confirm = () => true;
+  await page.state.editAgent({id: 2, name: 'two'});
+  page.triggerWatches();
+  assert.equal(page.state.agentForm.name, 'two');
+  assert.equal(page.listeners.get('beforeunload').size, 0);
+});
+
+test('model catalogue and group editor share one initial complete request per provider', async () => {
+  const page = mount('dashboard_settings_models.html');
+  page.replyWith(url => url.endsWith('/providers') ? envelope([pageProvider()]) : envelope(catalogue()));
+  assert.equal(await page.state.loadProviders(), true);
+  assert.equal(page.calls.filter(call => call.url.endsWith('/17/models')).length, 1);
+  assert.ok(page.state.modelCatalog(pageProvider()).items.length);
+  assert.equal(page.state.poolCatalogErrors[17], '');
+});
+
+test('a lost pool creation receipt reloads the list and blocks duplicate creates', async () => {
+  const page = mount('dashboard_settings_models.html');
+  page.state.poolForm.name = 'New group';
+  page.replyWith((url, init) => init.method ? envelope({}) : envelope([pagePool()]));
+  assert.equal(await page.state.saveModelPool(), false);
+  assert.equal(page.state.poolCreateUnconfirmed.value, true);
+  assert.equal(await page.state.saveModelPool(), false);
+  assert.deepEqual(page.calls.map(call => call.method), ['POST', 'GET']);
+});
+
+test('partial pool save reads server state and blocks any write until review', async () => {
+  const page = mount('dashboard_settings_models.html');
+  Object.assign(page.state.poolForm, pagePool(), {original_enabled: false});
+  page.replyWith((url, init) => {
+    if (url.endsWith('/members')) return response({error: 'interrupted'}, 503);
+    if (init.method) return envelope({version: 3});
+    return url.endsWith('/model-pools') ? envelope([]) : envelope(pagePool({version: 4}));
+  });
+  assert.equal(await page.state.saveModelPool(), false);
+  assert.equal(page.state.poolConflict.value.version, 4);
+  assert.match(page.state.poolError.value, /保存成员顺序/);
+  assert.equal(await page.state.saveModelPool(), false);
+  assert.equal(page.calls.filter(call => call.method === 'PUT').length, 2);
+});
+
+test('health retry clears failures and SSE rejection shows the supplied reason', async () => {
+  for (const name of ['models', 'agents']) {
+    const page = mount(`dashboard_settings_${name}.html`);
+    page.replyWith(() => response({error: 'temporary'}, 503));
+    await page.state.loadAiHealth();
+    assert.match(page.state.aiHealthError.value, /失败/);
+    page.replyWith(() => envelope({totals: {}}));
+    await page.state.loadAiHealth();
+    assert.equal(page.state.aiHealthError.value, '');
+    if (name === 'models') {
+      page.replyWith(url => url.endsWith('/events') ? response({error: '回执已失效'}, 410) : envelope({operation_id: 'fixture'}));
+      const state = await page.state.syncProviderModels(17);
+      assert.match(state.error_message, /回执已失效/);
+    }
+  }
+});
+
 test('actual page loads shared factories in order and API errors retain metadata', async () => {
   const m = mount('dashboard_settings_models.html', '?view=groups&provider=17&keep=1');
   assert.ok(m.components.has('ai-model-picker'));

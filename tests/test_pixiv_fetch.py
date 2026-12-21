@@ -180,6 +180,10 @@ def test_reply_and_fetch_result_cannot_cross_novel_identity():
 @pytest.mark.parametrize("endpoint", ["detail", "text"])
 @pytest.mark.parametrize("error,unavailable", [
     ({"user_message": "尚无此页", "message": ""}, True),
+    ({"user_message": "该作品已被删除，或作品ID不存在。"}, True),
+    ({"user_message": "該当作品は削除されたか、存在しない作品IDです。"}, True),
+    ({"user_message": "Temporary maintenance, please try again later"}, False),
+    ({"user_message": "请稍后重试"}, False),
     ({"user_message": "请稍后", "message": "Rate Limit"}, False),
     ({"user_message": "", "message": "invalid token private-secret"}, False),
 ])

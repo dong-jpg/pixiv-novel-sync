@@ -59,6 +59,7 @@ class SyncSettings:
     # 系列章节数远超单个作者的单轮作品体量，共用那个上限会把长系列永久截断：
     # 生产实测每轮 truncated_series=2，8 个订阅系列长期缺 76 章，高频重跑也补不齐。
     series_max_pages_per_run: int | None = None
+    series_inventory_reuse_days: int = 0
     user_backup_max_pages_per_run: int | None = None
     user_backup_users_per_run: int = 5
     rescue_archive_read_enabled: bool = False
@@ -77,7 +78,7 @@ class SyncSettings:
     auto_sync_following_novels_enabled: bool = True  # 同步关注用户小说
     auto_sync_following_novels_interval_hours: int = 6  # 关注用户小说同步间隔（小时）
     auto_sync_following_novels_cron: str = ""  # 关注用户小说cron表达式
-    auto_sync_following_novels_users_limit: int = 0  # 每轮同步的用户数限制，0=全部
+    auto_sync_following_novels_users_limit: int = 0
     auto_sync_user_status_enabled: bool = True  # 关注用户的用户状态更新
     auto_sync_user_status_interval_hours: int = 6  # 用户状态检查间隔（小时）
     auto_sync_user_status_cron: str = ""  # 用户状态检查cron表达式
@@ -206,7 +207,7 @@ def load_settings(config_path: str | Path | None = None, env_path: str | Path | 
         ),
         sync=SyncSettings(
             enabled=_coerce_bool(sync_raw.get("enabled"), False),
-            initial_manual_only=_coerce_bool(sync_raw.get("initial_manual_only"), True),
+            initial_manual_only=True,
             download_assets=_coerce_bool(sync_raw.get("download_assets"), True),
             write_markdown=_coerce_bool(sync_raw.get("write_markdown"), True),
             write_raw_text=_coerce_bool(sync_raw.get("write_raw_text"), True),
@@ -224,6 +225,7 @@ def load_settings(config_path: str | Path | None = None, env_path: str | Path | 
             archive_rescan_days=max(0, _coerce_int(sync_raw.get("archive_rescan_days"), 7)),
             following_max_novels_per_author=_coerce_optional_int(sync_raw.get("following_max_novels_per_author")),
             series_max_pages_per_run=_coerce_optional_int(sync_raw.get("series_max_pages_per_run")),
+            series_inventory_reuse_days=min(7, max(0, _coerce_int(sync_raw.get('series_inventory_reuse_days')))),
             user_backup_max_pages_per_run=_coerce_optional_int(sync_raw.get("user_backup_max_pages_per_run")),
             user_backup_users_per_run=_coerce_positive_int(sync_raw.get("user_backup_users_per_run"), 5),
             rescue_archive_read_enabled=_coerce_bool(sync_raw.get("rescue_archive_read_enabled"), False),
@@ -242,7 +244,6 @@ def load_settings(config_path: str | Path | None = None, env_path: str | Path | 
             auto_sync_following_novels_enabled=_coerce_bool(sync_raw.get("auto_sync_following_novels_enabled"), True),
             auto_sync_following_novels_interval_hours=_coerce_positive_int(sync_raw.get("auto_sync_following_novels_interval_hours"), 6),
             auto_sync_following_novels_cron=_coerce_str(sync_raw.get("auto_sync_following_novels_cron", ""), ""),
-            auto_sync_following_novels_users_limit=max(_coerce_int(sync_raw.get("auto_sync_following_novels_users_limit"), 0), 0),
             auto_sync_user_status_enabled=_coerce_bool(sync_raw.get("auto_sync_user_status_enabled"), True),
             auto_sync_user_status_interval_hours=_coerce_positive_int(sync_raw.get("auto_sync_user_status_interval_hours"), 6),
             auto_sync_user_status_cron=_coerce_str(sync_raw.get("auto_sync_user_status_cron", ""), ""),

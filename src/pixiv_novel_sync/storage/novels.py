@@ -93,13 +93,18 @@ class NovelsMixin:
         self._commit_if_needed()
 
     def upsert_source(self, record: SourceRecord) -> None:
+        identity = (record.novel_id, record.source_type, record.source_key)
+        if not self.conn.in_transaction and self.conn.execute(
+            'SELECT 1 FROM sources WHERE novel_id=? AND source_type=? AND source_key=?', identity,
+        ).fetchone():
+            return
         with self.transaction():
             cursor = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO sources (novel_id, source_type, source_key)
                 VALUES (?, ?, ?)
                 """,
-                (record.novel_id, record.source_type, record.source_key),
+                identity,
             )
             if cursor.rowcount:
                 self.refresh_rescue_sources(record.novel_id)
@@ -134,16 +139,19 @@ class NovelsMixin:
                 [(record.novel_id, record.asset_type, record.remote_url, record.local_path, record.file_hash) for record in records],
             )
 
-    def get_recorded_asset_urls(self, novel_id: int) -> set[str]:
+    def get_recorded_asset_paths(self, novel_id: int) -> dict[tuple[str, str], str]:
         rows = self.conn.execute(
             """
-            SELECT remote_url
+            SELECT asset_type, remote_url, local_path
             FROM assets
             WHERE novel_id = ? AND file_hash IS NOT NULL AND file_hash != ''
             """,
             (novel_id,),
         ).fetchall()
-        return {str(row[0]) for row in rows}
+        return {(row[0], row[1]): row[2] for row in rows}
+
+    def get_recorded_asset_urls(self, novel_id: int) -> set[str]:
+        return {url for _, url in self.get_recorded_asset_paths(novel_id)}
 
     def novel_archive_complete(self, novel_id: int, require_assets: bool = False) -> bool:
         """检查小说是否已达到可跳过同步的最低完整度。
@@ -168,7 +176,7 @@ class NovelsMixin:
                 """
                 SELECT 1
                 FROM assets
-                WHERE novel_id = ? AND remote_url = ? AND file_hash IS NOT NULL AND file_hash != ''
+                WHERE novel_id = ? AND remote_url = ? AND asset_type = 'cover' AND file_hash IS NOT NULL AND file_hash != ''
                 LIMIT 1
                 """,
                 (novel_id, cover_url),
@@ -185,7 +193,7 @@ class NovelsMixin:
         )
         self._commit_if_needed()
 
-    def get_novel_detail(self, novel_id: int) -> dict[str, Any] | None:
+    def get_novel_detail(self, novel_id: int, *, for_reader: bool = False) -> dict[str, Any] | None:
         row = self.conn.execute(
             """
             SELECT
@@ -210,8 +218,8 @@ class NovelsMixin:
                 n.archive_dir,
                 nt.text_raw,
                 nt.text_hash,
-                nt.text_markdown,
-                n.raw_json,
+                CASE WHEN NOT :reader OR nt.text_raw = '' THEN nt.text_markdown END AS text_markdown,
+                CASE WHEN NOT :reader THEN n.raw_json END AS raw_json,
                 rp.status AS reading_status,
                 rp.progress AS reading_progress,
                 rp.last_read_at
@@ -219,16 +227,19 @@ class NovelsMixin:
             LEFT JOIN users AS u ON u.user_id = n.user_id
             LEFT JOIN novel_texts AS nt ON nt.novel_id = n.novel_id
             LEFT JOIN reading_progress AS rp ON rp.novel_id = n.novel_id
-            WHERE n.novel_id = ?
+            WHERE n.novel_id = :novel_id
             """,
-            (novel_id,),
+            {'reader': for_reader, 'novel_id': novel_id},
         ).fetchone()
         if row is None:
             return None
 
         data = dict(row)
         data["novel_kind"] = "single" if data.get("series_id") is None else "series"
-        data["raw_json"] = self._load_raw_json(str(data.get("raw_json") or "{}"))
+        if for_reader:
+            data.pop('raw_json')
+        else:
+            data["raw_json"] = self._load_raw_json(str(data.get("raw_json") or "{}"))
         return data
 
     def list_novel_archive_refs(
@@ -296,47 +307,6 @@ class NovelsMixin:
             result.append(item)
         return result
 
-    def count_series_novel_texts(self, series_id: int) -> int:
-        """统计本地已保存正文的系列章节数。"""
-        row = self.conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM novels n
-            JOIN novel_texts nt ON nt.novel_id = n.novel_id
-            WHERE n.series_id = ? AND nt.has_content = 1
-            """,
-            (series_id,),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-    def count_series_complete_novels(self, series_id: int, require_assets: bool = False) -> int:
-        """统计系列里达到可跳过同步完整度的章节数。"""
-        if not require_assets:
-            return self.count_series_novel_texts(series_id)
-        row = self.conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM novels n
-            JOIN novel_texts nt ON nt.novel_id = n.novel_id
-            WHERE n.series_id = ?
-              AND nt.has_content = 1
-              AND (
-                    n.cover_url IS NULL
-                    OR n.cover_url = ''
-                    OR EXISTS (
-                        SELECT 1
-                        FROM assets a
-                        WHERE a.novel_id = n.novel_id
-                          AND a.remote_url = n.cover_url
-                          AND a.file_hash IS NOT NULL
-                          AND a.file_hash != ''
-                    )
-                  )
-            """,
-            (series_id,),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
     def list_series_novel_texts(self, series_id: int) -> list[dict[str, Any]]:
         """为写作导入复用阅读页的远端章序和发布日期回退顺序。"""
         from ..sync.series_inventory import observed_order
@@ -357,7 +327,8 @@ class NovelsMixin:
                 # FTS 走 rowid（== novel_id）：按 novel_id 会全表扫描 UNINDEXED 列，
                 # 生产实测单次 39 秒，详见 replace_fts 的说明。
                 self.conn.execute("DELETE FROM novel_fts WHERE rowid = ?", (novel_id,))
-                self.conn.execute("DELETE FROM pending_deletions WHERE item_type = 'novel' AND item_id = ?", (novel_id,))
+                self.conn.execute("DELETE FROM novel_fetch_attempts WHERE novel_id = ?", (novel_id,))
+                self.conn.execute("DELETE FROM pending_deletions WHERE item_type = 'novel' AND item_id = ? AND status != 'confirmed'", (novel_id,))
                 self.conn.execute("DELETE FROM recommendation_items WHERE novel_id = ?", (novel_id,))
                 self.conn.execute("DELETE FROM recommendation_feedback WHERE novel_id = ?", (novel_id,))
                 self.conn.execute("DELETE FROM reading_progress WHERE novel_id = ?", (novel_id,))
@@ -426,7 +397,7 @@ class NovelsMixin:
         elif category == "single":
             where_clauses.append("n.series_id IS NULL")
         elif category == "following":
-            where_clauses.append("EXISTS (SELECT 1 FROM sources s WHERE s.novel_id = n.novel_id AND (s.source_type = 'following_user_scan' OR s.source_type LIKE 'follow_feed_%'))")
+            where_clauses.append("EXISTS (SELECT 1 FROM sources s WHERE s.novel_id = n.novel_id AND s.source_type = 'following_user_scan')")
             empty_message = '当前还没有"关注用户小说列表"数据，请后续开启关注用户小说同步链路后再查看。'
 
         fts_query = escape_fts_query(search) if search else ""
@@ -573,6 +544,7 @@ class NovelsMixin:
                                 SELECT 1
                                 FROM assets a
                                 WHERE a.novel_id = n.novel_id
+                                  AND a.asset_type = 'cover'
                                   AND a.remote_url = n.cover_url
                                   AND a.file_hash IS NOT NULL
                                   AND a.file_hash != ''
@@ -619,14 +591,15 @@ class NovelsMixin:
         """
         if status == UNKNOWN_STATUS:
             self.conn.execute(
-                "UPDATE novels SET last_checked_at = CURRENT_TIMESTAMP WHERE novel_id = ?",
+                "UPDATE novels SET last_confirmed_at=coalesce(last_confirmed_at,last_checked_at,'1970-01-01'), "
+                "last_checked_at = CURRENT_TIMESTAMP WHERE novel_id = ?",
                 (novel_id,),
             )
         else:
             self.conn.execute(
                 """
                 UPDATE novels
-                SET status = ?,
+                SET status = ?, last_confirmed_at = CURRENT_TIMESTAMP,
                     last_checked_at = CURRENT_TIMESTAMP
                 WHERE novel_id = ?
                 """,
@@ -635,79 +608,33 @@ class NovelsMixin:
         self._commit_if_needed()
 
     def record_novel_fetch_failure(self, novel_id: int, cooldown_days: int, fail_streak: int = 3) -> None:
-        """记一次抓取失败；连败达到阈值进入冷却窗口。
-
-        失败退避的写入面：``fetch_fail_count`` 累加，满 ``fail_streak`` 次把
-        ``fetch_fail_until`` 设为 now + cooldown_days。content_unavailable
-        （真删/私密）由调用方单独计数，不走这里——那是终局结论，由现有语义跳过。
-        """
+        """在同一条语句内累加连败并设置冷却，包括尚未入库的作品。"""
         self.conn.execute(
-            """INSERT INTO novel_fetch_attempts(novel_id,failures) VALUES(?,1)
-            ON CONFLICT(novel_id) DO UPDATE SET failures=failures+1""", (novel_id,)
+            """INSERT INTO novel_fetch_attempts(novel_id,failures,retry_at)
+               VALUES(:id,1,CASE WHEN :threshold<=1 THEN datetime('now',:delay) END)
+               ON CONFLICT(novel_id) DO UPDATE SET failures=failures+1,
+                 retry_at=CASE WHEN failures+1>=:threshold THEN datetime('now',:delay) ELSE retry_at END""",
+            {'id': novel_id, 'threshold': int(fail_streak), 'delay': f'+{int(cooldown_days)} days'},
         )
-        self.conn.execute(
-            """UPDATE novel_fetch_attempts SET retry_at=datetime('now',?)
-            WHERE novel_id=? AND failures>=?""", (f"+{int(cooldown_days)} days", novel_id, fail_streak)
-        )
-        self.conn.execute(
-            """
-            UPDATE novels
-            SET fetch_fail_count = COALESCE(fetch_fail_count, 0) + 1
-            WHERE novel_id = ?
-            """,
-            (novel_id,),
-        )
-        row = self.conn.execute(
-            "SELECT fetch_fail_count FROM novels WHERE novel_id = ?", (novel_id,)
-        ).fetchone()
-        count = int(row[0]) if row else 1
-        if count >= int(fail_streak):
-            self.conn.execute(
-                """
-                UPDATE novels
-                SET fetch_fail_until = datetime('now', ?)
-                WHERE novel_id = ?
-                """,
-                (f"+{int(cooldown_days)} days", novel_id),
-            )
         self._commit_if_needed()
 
     def clear_novel_fetch_failures(self, novel_id: int) -> None:
         """同步成功后清零失败计数并解除冷却。"""
         self.conn.execute("DELETE FROM novel_fetch_attempts WHERE novel_id=?", (novel_id,))
-        self.conn.execute(
-            """
-            UPDATE novels
-            SET fetch_fail_count = 0, fetch_fail_until = NULL
-            WHERE novel_id = ? AND (COALESCE(fetch_fail_count, 0) != 0 OR fetch_fail_until IS NOT NULL)
-            """,
-            (novel_id,),
-        )
         self._commit_if_needed()
 
     def novel_in_fetch_cooldown(self, novel_id: int) -> bool:
         """该作品是否处于抓取失败冷却窗口内（调用方本轮应跳过重试）。"""
-        pending = self.conn.execute(
-            "SELECT 1 FROM novel_fetch_attempts WHERE novel_id=? AND retry_at>datetime('now')", (novel_id,)
-        ).fetchone()
-        if pending:
-            return True
-        row = self.conn.execute(
-            "SELECT fetch_fail_until FROM novels WHERE novel_id = ?",
-            (novel_id,),
-        ).fetchone()
-        if not row or not row[0]:
-            return False
-        until = str(row[0])
-        current = self.conn.execute("SELECT datetime('now')").fetchone()
-        return bool(current) and until > str(current[0])
+        return self.conn.execute(
+            "SELECT 1 FROM novel_fetch_attempts WHERE novel_id=? AND datetime(retry_at)>datetime('now')", (novel_id,)
+        ).fetchone() is not None
 
     def get_novel_ids_for_status_check(self, limit: int | None = None) -> list[int]:
         """按 last_checked_at 升序返回待状态检查的小说 ID（从未检查过的排最前）。
 
         全量检查 6971 篇需要约 4 小时，长时间高频调用正是 Pixiv 限流的诱因。状态检查
         任务改为每轮只取一批（``limit``），多轮之间按 last_checked_at 自然轮转覆盖全库。
-        ``limit`` 为 None / 非正数时返回全部 ID（与 ``get_all_novel_ids`` 同一集合）。
+        ``limit`` 为 None / 非正数时返回全部 ID。
         """
         sql = (
             "SELECT novel_id FROM novels "

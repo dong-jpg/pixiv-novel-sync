@@ -108,6 +108,20 @@ test('pending: new failure survives a late old success', async () => {
   assert.equal(m.state.currentType.value, 'series');
 });
 
+test('pending: late detection submission cannot start background polling after unmount', async () => {
+  const page = mount('dashboard_pending_deletions.html');
+  const delayed = deferred();
+  page.replyWith(() => delayed.promise);
+  const first = page.state.triggerDetection();
+  await page.state.triggerDetection();
+  page.unmount();
+  delayed.resolve(response({ok: true, job: {job_id: 'fixture'}}));
+  await first;
+  page.advance(10000);
+  assert.equal(page.calls.length, 1);
+  assert.equal(page.listeners.get('visibilitychange')?.size || 0, 0);
+});
+
 test('pending: inline retry repeats only the selected GET, never detect/delete/restore', async () => {
   const m = mount('dashboard_pending_deletions.html');
   m.replyWith(() => { throw new Error('Fixture offline'); });
@@ -1197,6 +1211,34 @@ test('WB-1: confirmed PUT with failed read-back is not a retryable write failure
   assert.equal(m.state.aiMessageType.value, 'warning');
   await m.state.batchRebind();
   assert.equal(m.calls.filter(call => call.method === 'PUT').length, 1);
+});
+
+test('archive reading switch saves only its flag and preserves unsaved retention edits', async () => {
+  const mounted = mount('dashboard_settings_system.html');
+  const retention = {pending_deletion_cleanup_confirmed_days: 4, task_log_retention_days: 13};
+  mounted.state.settings.value = {...retention, rescue_archive_read_enabled: false};
+  mounted.replyWith(() => response({ok: true, sync: {task_log_retention_days: 30, rescue_archive_read_enabled: true}}));
+  await mounted.state.saveArchiveAccess({target: {checked: true}});
+  assert.equal(mounted.calls[0].url, '/api/dashboard/settings/system');
+  assert.equal(mounted.calls[0].method, 'PUT');
+  assert.deepEqual(JSON.parse(mounted.calls[0].options.body), {rescue_archive_read_enabled: true});
+  assert.deepEqual(plain(mounted.state.settings.value), {...retention, rescue_archive_read_enabled: true});
+  await mounted.state.saveSettings();
+  assert.deepEqual(JSON.parse(mounted.calls[1].options.body), retention);
+});
+
+test('archive switch rolls back rejected changes and invalid retention is never submitted', async () => {
+  const mounted = mount('dashboard_settings_system.html'), target = {checked: true};
+  mounted.state.settings.value = {rescue_archive_read_enabled: false, pending_deletion_cleanup_confirmed_days: 1,
+    task_log_retention_days: 0};
+  mounted.replyWith(() => response({ok: false, error: '无效设置'}, 400));
+  await mounted.state.saveArchiveAccess({target});
+  assert.equal(target.checked, false);
+  assert.equal(mounted.state.settings.value.rescue_archive_read_enabled, false);
+  assert.match(mounted.state.accessMessage.value, /保存失败/);
+  await mounted.state.saveSettings();
+  assert.equal(mounted.calls.length, 1);
+  assert.match(mounted.state.saveMessage.value, /大于 0 的整数/);
 });
 
 function tokenModal(m) { return m.html.match(/<app-modal\b[^>]*title="救援 API Token"[\s\S]*?<\/app-modal>/)?.[0] || ''; }

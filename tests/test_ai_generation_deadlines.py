@@ -12,6 +12,7 @@ import requests
 
 from pixiv_novel_sync.ai import model_router, providers
 from pixiv_novel_sync.ai.service import AIWritingService
+from pixiv_novel_sync.storage.ai import core as ai_storage
 from pixiv_novel_sync.storage_db import Database
 
 
@@ -90,6 +91,7 @@ def transport(request, tmp_path, monkeypatch):
     protocol, stream = request.param
     clock = Clock()
     monkeypatch.setattr(model_router, "_utc_now", clock.utcnow)
+    monkeypatch.setattr(ai_storage, "_utc_now", clock.utcnow)
     monkeypatch.setattr(model_router, "time", SimpleNamespace(monotonic=clock.monotonic))
     monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.advance))
     env = SimpleNamespace(protocol=protocol, stream=stream, clock=clock, calls=[], responses=[],
@@ -316,6 +318,23 @@ def test_lower_configured_timeout_is_not_raised(transport):
     assert_closed(env, result)
 
 
+def test_late_first_non_stream_chunk_cannot_publish(transport):
+    env = transport
+    if env.stream:
+        pytest.skip("non-stream response only")
+    env.db.update_ai_provider(env.provider_id, {"timeout_seconds": 30, "max_retries": 0})
+
+    def late_body():
+        env.clock.advance(45)
+        return success(env.protocol, False, "late").chunks[0]
+
+    env.responses = [Response([late_body])]
+    result = env.invoke(seconds=300)
+    assert result.job_status == "failed"
+    assert not result.output_text
+    assert assert_closed(env, result)["attempts"][0]["error_category"] == "timeout"
+
+
 def test_expired_route_does_not_reserve_or_send(transport):
     env = transport
     result = env.invoke(0)
@@ -466,6 +485,41 @@ def test_stalled_ping_candidate_fails_over_to_healthy_fallback(transport):
     job = assert_closed(env, result)
     assert [a["status"] for a in job["attempts"]] == ["failed", "succeeded"]
     assert job["attempts"][0]["error_category"] == "timeout"
+
+
+def test_first_request_reserves_fallback_time_before_output(transport):
+    env = transport
+    _attach_pool_with_fallback(env, timeout_seconds=120, max_retries=1)
+
+    def late_chunk():
+        env.clock.advance(16)
+        return success(env.protocol, env.stream, "late").chunks[0]
+
+    env.responses = [Response([late_chunk]), success(env.protocol, env.stream, "fallback")]
+    result = env.invoke(seconds=30)
+    assert result.job_status == "succeeded" and result.output_text == "fallback"
+    assert [call["timeout"] for call in env.calls] == pytest.approx([15, 14])
+    assert assert_closed(env, result)["attempts"][0]["error_category"] == "timeout"
+
+
+def test_first_output_releases_fallback_reservation(transport):
+    env = transport
+    if not env.stream:
+        pytest.skip("streaming response only")
+    _attach_pool_with_fallback(env, timeout_seconds=120, max_retries=1)
+    response = success(env.protocol, True, "first")
+    terminal = response.chunks[-1]
+
+    def delayed_terminal():
+        env.clock.advance(16)
+        return terminal
+
+    response.chunks[-1] = delayed_terminal
+    env.responses = [response]
+    result = env.invoke(seconds=30)
+    assert result.output_text == "first" and result.job_status == "succeeded"
+    assert len(env.calls) == 1
+    assert_closed(env, result)
 
 
 def test_multi_candidate_hands_off_after_slow_timeout_but_keeps_fast_retry(transport):

@@ -113,6 +113,9 @@ function mount(name, search = '') {
     },
   });
   window.Vue = context.Vue;
+  document.addEventListener = window.addEventListener;
+  document.removeEventListener = window.removeEventListener;
+  vm.runInContext(base.slice(base.indexOf('window.readJson ='), base.indexOf('window.formatDbTime =')), context);
   // Reuse the real error/query/API helpers; only the transport is replaced.
   for (const helper of ['errorText', 'readListQuery', 'writeListQuery']) {
     const match = base.match(new RegExp(`window\\.${helper} = function[\\s\\S]*?\\n    };`));
@@ -129,8 +132,8 @@ function mount(name, search = '') {
     assert.ok(script[1].includes('nonce="{[ csp_nonce() ]}"'), 'Shipped scripts require the CSP nonce');
     const src = script[1].match(/\bsrc="([^"]+)"/)?.[1];
     if (src) {
-      assert.match(src, /^\/static\/js\/ai_[a-z_]+\.js$/, 'Only local unversioned AI scripts');
-      const file = path.join(templates, '..', src.slice(1));
+      assert.match(src, /^\/static\/js\/ai_[a-z_]+\.js\?v=[0-9a-f]{12}$/, 'Only local versioned AI scripts');
+      const file = path.join(templates, '..', src.slice(1).split('?')[0]);
       vm.runInContext(fs.readFileSync(file, 'utf8'), context, {filename: src});
     } else vm.runInContext(script[2], context, {filename: name});
   }

@@ -16,6 +16,8 @@ INSTALL_DIR="${HOME}/pixiv-novel-sync"
 SERVICE_NAME="pixiv-novel-sync"
 FLASK_PORT=5011       # Flask 内部端口
 NGINX_PORT=80         # Nginx 对外端口（用户访问）
+BACKUP_DIR="${INSTALL_DIR}/.backup/$(date +%Y%m%d_%H%M%S).$$"
+PIXIV_SERVER_NAME="${PIXIV_SERVER_NAME:-pixiv.dongboapp.com}"
 
 # 检测是否已安装
 if [ -d "$INSTALL_DIR" ]; then
@@ -31,15 +33,22 @@ fi
 # 1. 安装系统依赖
 echo -e "${GREEN}[1/8] 安装系统依赖...${NC}"
 sudo apt update -qq
-sudo apt install -y -qq python3 python3-pip python3-venv git nginx acl gettext-base curl > /dev/null 2>&1
+sudo apt install -y -qq python3 python3-pip python3-venv git nginx acl gettext-base curl util-linux > /dev/null 2>&1
 
 # 2. 克隆或更新代码
 echo -e "${GREEN}[2/8] 获取最新代码...${NC}"
 if [ -d "$INSTALL_DIR/.git" ]; then
     cd "$INSTALL_DIR"
     # 备份配置文件
-    cp -f .env .env.bak 2>/dev/null || true
-    cp -f config/config.yaml config/config.yaml.bak 2>/dev/null || true
+    mkdir -p .backup
+    mkdir "$BACKUP_DIR"
+    if [ -f .env ]; then
+        cp .env "$BACKUP_DIR/.env"
+    fi
+    if [ -f config/config.yaml ]; then
+        cp config/config.yaml "$BACKUP_DIR/config.yaml"
+    fi
+    echo "  当前配置备份目录：$BACKUP_DIR"
 
     # 拉取最新代码
     UPDATE_BRANCH="$(git symbolic-ref --quiet --short HEAD)"
@@ -72,25 +81,25 @@ fi
 
 # 3. 清理旧的 Python 缓存
 echo -e "${GREEN}[3/8] 清理旧缓存...${NC}"
-find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-find . -type f -name "*.pyc" -delete 2>/dev/null || true
-find . -type f -name "*.pyo" -delete 2>/dev/null || true
+find src/pixiv_novel_sync -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 
 # 4. 创建虚拟环境并安装依赖
 echo -e "${GREEN}[4/8] 安装 Python 依赖...${NC}"
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip -q
-pip install -e . -q
-playwright install chromium
+python -m pip install -e '.[browser]' -q
+python -m playwright install chromium
 
 # 5. 恢复或创建配置文件
 echo -e "${GREEN}[5/8] 配置文件...${NC}"
-if [ -f ".env.bak" ]; then
-    mv .env.bak .env
+if [ -f .env ]; then
+    echo "  保留现有 .env 配置"
+elif [ -f "$BACKUP_DIR/.env" ]; then
+    cp -n "$BACKUP_DIR/.env" .env
     echo "  已恢复 .env 配置"
 elif [ -f ".env.example" ]; then
-    cp .env.example .env
+    cp -n .env.example .env
     # Fresh Nginx installs override example placeholders, not restored user choices.
     sed -i -e 's/^PIXIV_COOKIE_SECURE=.*/PIXIV_COOKIE_SECURE=1/' \
         -e 's/^DASHBOARD_TRUST_PROXY=.*/DASHBOARD_TRUST_PROXY=1/' .env
@@ -112,11 +121,13 @@ fi
 
 chmod 0600 .env
 
-if [ -f "config/config.yaml.bak" ]; then
-    mv config/config.yaml.bak config/config.yaml
+if [ -f config/config.yaml ]; then
+    echo "  保留现有 config.yaml 配置"
+elif [ -f "$BACKUP_DIR/config.yaml" ]; then
+    cp -n "$BACKUP_DIR/config.yaml" config/config.yaml
     echo "  已恢复 config.yaml 配置"
 elif [ -f "config/config.yaml.example" ]; then
-    cp config/config.yaml.example config/config.yaml
+    cp -n config/config.yaml.example config/config.yaml
 fi
 
 # 创建数据目录
@@ -137,22 +148,7 @@ sudo usermod -a -G www-data $(whoami)
 sudo setfacl -d -m g::rwx /var/cache/nginx/pixiv_img
 sudo setfacl -m g::rwx /var/cache/nginx/pixiv_img
 
-# 渲染 Nginx 配置。只替换这三个占位符，避免把 $host 等 nginx 变量清掉。
-PIXIV_SERVER_NAME="${PIXIV_SERVER_NAME:-pixiv.dongboapp.com}"
-PIXIV_SSL_CERTIFICATE="${PIXIV_SSL_CERTIFICATE:-/etc/ssl/certs/${PIXIV_SERVER_NAME}.pem}"
-PIXIV_SSL_CERTIFICATE_KEY="${PIXIV_SSL_CERTIFICATE_KEY:-/etc/ssl/private/${PIXIV_SERVER_NAME}.key}"
-export PIXIV_SERVER_NAME PIXIV_SSL_CERTIFICATE PIXIV_SSL_CERTIFICATE_KEY
-envsubst '${PIXIV_SERVER_NAME} ${PIXIV_SSL_CERTIFICATE} ${PIXIV_SSL_CERTIFICATE_KEY}' \
-  < config/nginx/pixiv-novel-sync.conf \
-  | sudo tee /etc/nginx/sites-available/pixiv-novel-sync > /dev/null
-sudo ln -sf /etc/nginx/sites-available/pixiv-novel-sync /etc/nginx/sites-enabled/pixiv-novel-sync
-
-# 删除默认配置（避免冲突）
-sudo rm -f /etc/nginx/sites-enabled/default
-
-# nginx -t 失败必须中止：写在 && 左边时 set -e 不会退出。
-sudo nginx -t
-sudo systemctl restart nginx
+bash scripts/install_nginx.sh
 echo "  Nginx 配置完成，监听端口: ${NGINX_PORT}"
 
 # 7. 创建 systemd 服务
@@ -187,7 +183,7 @@ sleep 2
 if sudo systemctl is-active --quiet ${SERVICE_NAME} && sudo systemctl is-active --quiet nginx; then
     echo -e "${GREEN}=== 部署成功! ===${NC}"
     echo ""
-    echo "访问地址: http://$(hostname -I | awk '{print $1}'):${NGINX_PORT}"
+    echo "访问地址: https://${PIXIV_SERVER_NAME}"
     echo ""
     echo "架构说明:"
     echo "  Nginx (端口 ${NGINX_PORT}) → Flask (端口 ${FLASK_PORT})"

@@ -1,4 +1,5 @@
 import threading
+from datetime import datetime, timedelta, timezone
 
 from pixiv_novel_sync.preference_learning.library import LibraryAnalysisService
 from pixiv_novel_sync.storage_db import Database
@@ -46,6 +47,7 @@ def test_disabling_policy_stops_child_before_publish_without_releasing_busy_slot
         assert result["status"] == "paused" and result["report"] is None
         assert result["request_count"] == 1
         assert service.state()["policy"]["allocated"] == disabled["allocated"]
+        assert not bridge.env.db.has_analysis_work()
         service.tick()
         assert len(created_runs(bridge.env.db)) == 1
     finally:
@@ -97,5 +99,59 @@ def test_discovery_hook_never_runs_under_an_outer_control_scope(tmp_path, monkey
         assert not seen
         bridge.coordinator.wake("scheduler_tick")
         assert seen == ["scheduler_tick"]
+    finally:
+        bridge.close()
+
+
+def test_scheduler_tick_only_probes_when_analysis_is_idle(tmp_path, monkeypatch):
+    bridge = make_bridge(tmp_path, monkeypatch)
+    try:
+        database = bridge.env.db
+        run = database.get_work_analysis(bridge.env.run_id)
+        bridge.coordinator.request_control(bridge.env.run_id, "cancel", run["version"])
+        seen = []
+        bridge.coordinator.set_discovery_hook(seen.append, probe_idle=True)
+        assert not database.has_analysis_work()
+        original = bridge.coordinator.db_factory
+        statements = []
+
+        def trace_factory():
+            connection = original()
+            connection.conn.set_trace_callback(statements.append)
+            return connection
+
+        monkeypatch.setattr(bridge.coordinator, "db_factory", trace_factory)
+        assert not bridge.coordinator.wake("scheduler_tick")
+        assert not seen and len(statements) == 1 and statements[0].startswith("SELECT EXISTS")
+        bridge.coordinator.wake("completion")
+        assert seen == ["completion"]
+        database.conn.execute("UPDATE library_analysis_policy SET enabled=1, next_run_at='2999-01-01 00:00:00'")
+        assert database.library_analysis_due_policy() is None
+        assert not bridge.coordinator.wake("scheduler_tick")
+        assert seen == ["completion"]
+        database.conn.execute("UPDATE library_analysis_policy SET next_run_at=CURRENT_TIMESTAMP")
+        assert database.library_analysis_due_policy() is not None
+        assert database.has_analysis_work()
+        database.conn.execute("UPDATE library_analysis_policy SET next_run_at=NULL")
+        assert database.has_analysis_work()
+        bridge.coordinator.wake("scheduler_tick")
+        assert seen[-1] == "scheduler_tick"
+    finally:
+        bridge.close()
+
+
+def test_idle_probe_waits_until_work_lease_expires(tmp_path, monkeypatch):
+    bridge = make_bridge(tmp_path, monkeypatch)
+    try:
+        database = bridge.env.db
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        assert database.has_analysis_work()
+        database.claim_work_analysis(bridge.env.run_id, now=now, slice_seconds=60)
+        monkeypatch.setattr("pixiv_novel_sync.storage.work_analysis.common.utc_now", lambda: now)
+        assert not database.has_analysis_work()
+        now += timedelta(minutes=1)
+        assert database.has_analysis_work()
+        assert database.recover_work_analyses(now=now) == 1
+        assert not database.has_analysis_work()
     finally:
         bridge.close()

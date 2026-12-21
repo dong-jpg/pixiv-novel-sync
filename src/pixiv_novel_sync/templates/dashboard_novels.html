@@ -153,7 +153,7 @@
             <span class="text-white/80 text-4xl font-bold select-none">{{ (item.title || '?').substring(0, 1) }}</span>
           </div>
           <!-- Cover Image -->
-          <img v-if="item.cover_url"
+          <img v-if="item.cover_url" loading="lazy" decoding="async"
                :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)"
                class="absolute inset-0 w-full h-full object-cover"
                @error="item.cover_url = ''" alt="">
@@ -191,7 +191,7 @@
           </h3>
           <div class="flex items-center gap-1.5 mb-1.5">
             <div class="w-5 h-5 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0 overflow-hidden">
-              <img v-if="item.author_avatar_url"
+              <img v-if="item.author_avatar_url" loading="lazy" decoding="async"
                    :src="'/proxy/image?url=' + encodeURIComponent(item.author_avatar_url)"
                    class="w-full h-full object-cover" @error="item.author_avatar_url = ''" alt="">
               <span v-else class="text-[9px] text-gray-500 font-bold">{{ (item.author_name || '?').substring(0, 1) }}</span>
@@ -221,7 +221,7 @@
             <span class="text-white/80 text-4xl font-bold select-none">{{ (item.series_title || '?').substring(0, 1) }}</span>
           </div>
           <!-- Cover Image -->
-          <img v-if="item.cover_url"
+          <img v-if="item.cover_url" loading="lazy" decoding="async"
                :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)"
                class="absolute inset-0 w-full h-full object-cover"
                @error="item.cover_url = ''" alt="">
@@ -246,7 +246,7 @@
           </h3>
           <div class="flex items-center gap-1.5 mb-1.5">
             <div class="w-5 h-5 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0 overflow-hidden">
-              <img v-if="item.author_avatar_url"
+              <img v-if="item.author_avatar_url" loading="lazy" decoding="async"
                    :src="'/proxy/image?url=' + encodeURIComponent(item.author_avatar_url)"
                    class="w-full h-full object-cover" @error="item.author_avatar_url = ''" alt="">
               <span v-else class="text-[9px] text-gray-500 font-bold">{{ (item.author_name || '?').substring(0, 1) }}</span>
@@ -271,7 +271,7 @@
           <div v-if="!item.cover_url" class="absolute inset-0 flex items-center justify-center">
             <span class="text-white/80 text-4xl font-bold select-none">{{ (item.title || '?').substring(0, 1) }}</span>
           </div>
-          <img v-if="item.cover_url"
+          <img v-if="item.cover_url" loading="lazy" decoding="async"
                :src="'/proxy/image?url=' + encodeURIComponent(item.cover_url)"
                class="absolute inset-0 w-full h-full object-cover"
                @error="item.cover_url = ''" alt="">
@@ -325,7 +325,6 @@
     <div v-if="!loading && !error && items.length > 0" class="flex flex-col sm:flex-row items-center justify-between gap-3 mt-8 px-1">
       <div class="flex items-center gap-2 text-sm text-gray-500">
         <span>共 {{ totalItems }} 条</span>
-        <span class="text-gray-400 ml-2">共 {{ totalItems }} 条</span>
       </div>
       <app-pagination
         :page="page"
@@ -470,9 +469,8 @@
             const response = await fetch('/api/dashboard/rescues?' + params.toString(), {
               signal: controller.signal
             });
-            const result = await response.json();
+            const result = await window.readJson(response);
             if (controller !== fetchAbortController || controller.signal.aborted) return;
-            if (!response.ok || result.ok === false) throw new Error(result.error || '救援数据加载失败');
             const data = result.data || {};
             items.value = data.items || [];
             totalItems.value = data.total || 0;
@@ -496,9 +494,7 @@
             signal: controller.signal
           });
 
-          if (!res.ok) throw new Error('API Request Failed');
-
-          const data = await res.json();
+          const data = await window.readJson(res);
           if (controller !== fetchAbortController || controller.signal.aborted) return;
           items.value = data.items || [];
           totalItems.value = data.total || 0;
@@ -512,7 +508,7 @@
             const backendMessage = String(err.message || '').trim();
             const displayError = backendMessage &&
               backendMessage !== 'Failed to fetch' &&
-              backendMessage !== 'API Request Failed'
+              err.status != null
               ? backendMessage
               : '加载失败，请检查网络连接或稍后重试。';
             error.value = displayError;

@@ -83,11 +83,11 @@
         <div class="dashboard-task-actions">
           <button type="button" @click="toggleAutoSync" :disabled="togglingAutoSync"
             class="library-btn disabled:opacity-50"
-            :class="autoSyncStatus?.running
+            :class="autoSyncEnabled
               ? 'text-green-600 bg-green-50 border-green-200 hover:bg-green-100'
               : 'text-gray-500 bg-gray-50 border-gray-200 hover:bg-gray-100'">
-            <span class="w-1.5 h-1.5 rounded-full" :class="autoSyncStatus?.running ? 'bg-green-500 pulse-soft' : 'bg-gray-400'"></span>
-            {{ autoSyncStatus?.running ? '停用定时同步' : '启用定时同步' }}
+            <span class="w-1.5 h-1.5 rounded-full" :class="autoSyncEnabled ? 'bg-green-500 pulse-soft' : 'bg-gray-400'"></span>
+            {{ autoSyncEnabled ? '停用定时同步' : '启用定时同步' }}
           </button>
 
           <a v-if="isTaskRunning" href="/dashboard/logs"
@@ -161,13 +161,16 @@
       const loadingJob = ref(true);
 
       const autoSyncStatus = ref({ running: false });
+      const autoSyncEnabled = computed(() => autoSyncStatus.value.enabled ?? autoSyncStatus.value.running);
       const togglingAutoSync = ref(false);
 
       const recommendations = window.useRecommendations();
       const { loadRecommendationItems } = recommendations;
 
-      let pollInterval = null;
-      let autoSyncInterval = null;
+      let stopJobPolling, stopAutoPolling;
+      let disposed = false;
+      let readingStats = false;
+      let statusGeneration = 0;
 
       // ── Computed ──
       const isTaskRunning = computed(() => {
@@ -202,10 +205,13 @@
 
       // ── Data Fetching ──
       const fetchStatus = async () => {
+        if (readingStats || disposed) return;
+        readingStats = true;
+        const initial = loadingStats.value;
         try {
           const res = await fetch('/api/dashboard/status');
-          if (res.ok) {
-            const data = await res.json();
+          const data = await window.readJson(res);
+          if (!disposed) {
             const s = data.stats || {};
             stats.value = {
               novels_count: s.novels_count || 0,
@@ -217,27 +223,27 @@
               feed_last_complete_at: s.feed_last_complete_at || null,
             };
 
-            if (data.latest_job) {
+            if (initial && data.latest_job) {
               updateJob(data.latest_job);
             }
           }
         } catch(e) { console.error(e); }
-        finally { loadingStats.value = false; loadingJob.value = false; }
+        finally {
+          readingStats = false;
+          loadingStats.value = false;
+          if (initial) loadingJob.value = false;
+        }
       };
 
       const fetchJobStatus = async () => {
-        if (loadingJob.value) return;
+        if (loadingJob.value || disposed) return;
+        loadingJob.value = true;
         try {
-          // 只有运行中/排队中的任务才带 job_id 跟踪；已结束任务让接口返回最新
-          const status = latestJob.value?.status;
-          const isActive = status === 'running' || status === 'queued' || status === 'cancel_requested';
-          const jobIdParam = (latestJob.value?.job_id && isActive) ? `?job_id=${latestJob.value.job_id}` : '';
-          const res = await fetch(`/api/dashboard/sync/status${jobIdParam}`);
-          if (res.ok) {
-            const data = await res.json();
-            if (data.job) updateJob(data.job);
-          }
-        } catch(e) { console.error(e); }
+          const res = await fetch('/api/dashboard/sync/status');
+          const data = await window.readJson(res);
+          if (!disposed && 'job' in data) updateJob(data.job);
+        } catch(e) { return false; }
+        finally { loadingJob.value = false; }
       };
 
       // 首页只保留运行状态与进度百分比，日志不再在此渲染
@@ -246,10 +252,13 @@
       };
 
       const fetchAutoSync = async () => {
+        if (disposed) return;
+        const generation = ++statusGeneration;
         try {
           const res = await fetch('/api/dashboard/auto-sync/status');
-          if (res.ok) autoSyncStatus.value = await res.json();
-        } catch(e) {}
+          const data = await window.readJson(res);
+          if (!disposed && generation === statusGeneration) autoSyncStatus.value = data;
+        } catch(e) { return false; }
       };
 
       // ── Actions ──
@@ -259,7 +268,7 @@
           const res = await window.csrfFetch('/api/dashboard/auto-sync/toggle', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: !autoSyncStatus.value.running })
+            body: JSON.stringify({ enabled: !autoSyncEnabled.value })
           });
           if (!res.ok) {
             const data = await res.json().catch(() => ({}));
@@ -287,40 +296,29 @@
 
       // ── Lifecycle ──
       onMounted(async () => {
-        fetchStatus();
         fetchAutoSync();
         loadRecommendationItems();
+        await fetchStatus();
         await fetchJobStatus();
-        const armJobPoll = () => {
-          clearInterval(pollInterval);
-          const status = latestJob.value && latestJob.value.status;
-          const busy = status === 'running' || status === 'queued' || status === 'cancel_requested';
-          pollInterval = setInterval(async () => {
-            // 标签页隐藏时跳过本轮请求（setInterval 继续走，只是不发请求）：
-            // 空闲 20s / 忙碌 3s 的节奏是既有契约（frontend_library_os 测试锁定），
-            // 这里只去掉「后台标签页白白轮询」的部分
-            if (document.hidden) return;
-            await fetchJobStatus();
-            armJobPoll();
-          }, busy ? 3000 : 20000);
-        };
-        armJobPoll();
-        autoSyncInterval = setInterval(() => {
-          if (document.hidden) return;
-          fetchAutoSync();
-        }, 10000);
+        if (disposed) return;
+        stopJobPolling = window.createVisiblePoller(fetchJobStatus, () => isTaskRunning.value ? 3000 : 20000);
+        stopAutoPolling = window.createVisiblePoller(fetchAutoSync, 10000);
+        document.addEventListener('visibilitychange', refreshStats);
       });
 
+      const refreshStats = () => { if (!document.hidden && !loadingStats.value) fetchStatus(); };
       onUnmounted(() => {
-        clearInterval(pollInterval);
-        clearInterval(autoSyncInterval);
+        disposed = true;
+        stopJobPolling?.();
+        stopAutoPolling?.();
+        document.removeEventListener('visibilitychange', refreshStats);
       });
 
       return {
         stats, loadingStats,
         latestJob, loadingJob, isTaskRunning, progressPercent, currentTaskName, currentTaskLine,
         ...recommendations,
-        autoSyncStatus, togglingAutoSync, toggleAutoSync, stopAutoTask,
+        autoSyncStatus, autoSyncEnabled, togglingAutoSync, toggleAutoSync, stopAutoTask,
       };
     }
   });

@@ -220,7 +220,7 @@
   {# Tailwind 生成的静态 CSS，改模板类名后用 python scripts/build_tailwind_css.py 重生成（会顺带更新 ?v=）。
      必须是 <head> 的最后一个样式：原 Play CDN 把生成的 <style> 追加在 head 末尾，同权重时工具类
      压过上面的 library-* 与页面 extra_head 规则，挪到前面会改变层叠结果。 #}
-  <link rel="stylesheet" href="/static/css/tailwind.css?v=36356ed066c9">
+  <link rel="stylesheet" href="/static/css/tailwind.css?v=3a33bb9ceb00">
 </head>
 <body class="antialiased {% block body_class %}{% endblock %}">
 
@@ -357,10 +357,56 @@
     // 从任意响应里取出可读的失败原因：后端错误体有 error / detail 两种字段，
     // 只读 message 会得到 undefined。
     window.errorText = function (data, response) {
+      if (response?.status === 401) return '登录已失效，请重新登录。';
       if (data && (data.detail || data.error || data.message)) {
         return data.detail || data.error || data.message;
       }
+      if (response?.status === 403) return '无权访问，请检查登录状态。';
       return `HTTP ${response ? response.status : '?'}`;
+    };
+    window.readJson = async function (response) {
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data || typeof data !== 'object' || data.ok === false) {
+        const message = response.ok && (!data || typeof data !== 'object')
+          ? '服务器响应格式错误，请刷新或重新登录。' : window.errorText(data, response);
+        throw Object.assign(new Error(message), {status: response.status, data});
+      }
+      return data;
+    };
+    window.createVisiblePoller = function (refresh, interval, immediate = false) {
+      let timer, running = false, disposed = false, failures = 0, pending = false;
+      const schedule = () => {
+        if (disposed || document.hidden) return;
+        const delay = typeof interval === 'function' ? interval() : interval;
+        timer = setTimeout(tick, Math.min(60000, delay * 2 ** failures));
+      };
+      const tick = async () => {
+        if (disposed || document.hidden) return;
+        if (running) { pending = true; return; }
+        running = true;
+        try {
+          failures = await refresh() === false ? Math.min(failures + 1, 6) : 0;
+        } catch (error) {
+          failures = Math.min(failures + 1, 6);
+          console.warn('自动刷新失败', error.message);
+        } finally {
+          running = false;
+          if (pending) { pending = false; tick(); }
+          else schedule();
+        }
+      };
+      const visibility = () => {
+        clearTimeout(timer);
+        if (!document.hidden) tick();
+      };
+      document.addEventListener('visibilitychange', visibility);
+      if (immediate) tick();
+      else schedule();
+      return () => {
+        disposed = true;
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', visibility);
+      };
     };
     window.formatDbTime = function (value, opts) {
       if (value == null || value === '' || value === '-') return value ? String(value) : '';

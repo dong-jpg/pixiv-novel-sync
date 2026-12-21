@@ -145,7 +145,8 @@ def test_new_novel_without_bookmark_context_lands_in_public_tree(tmp_path: Path)
 def test_only_bookmark_and_private_following_pass_an_explicit_restrict() -> None:
     offenders: list[str] = []
     call_sites = 0
-    for relative in ("sync_engine.py", "jobs/services.py", "sync/subscribed_series.py", "sync/following_updates.py", "jobs/quick_sync.py"):
+    for relative in ("sync_engine.py", "jobs/services.py", "sync/subscribed_series.py", "sync/following_updates.py",
+                     "sync/following_rotation.py", "jobs/quick_sync.py"):
         path = SRC_ROOT / relative
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):

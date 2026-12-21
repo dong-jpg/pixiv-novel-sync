@@ -160,13 +160,13 @@
     showStatus($('statusBox'), 'pending', spin + '正在启动自动登录...');
     try {
       const resp = await csrfFetch('/api/token-jobs', { method: 'POST' });
-      const data = await resp.json();
+      const data = await window.readJson(resp);
+      if (!data.task_id) throw new Error('未取得登录任务编号，请刷新后重试。');
       taskId = data.task_id;
       setStep(1, 'done'); setStep(2, 'active');
       showStatus($('statusBox'), 'waiting', spin + '正在后台模拟登录，需 1-2 分钟...');
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = setInterval(pollTask, 2000);
-      await pollTask();
+      pollTimer?.();
+      pollTimer = window.createVisiblePoller(pollTask, 2000, true);
     } catch (e) {
       showStatus($('statusBox'), 'error', '<strong>启动失败：</strong>' + escapeHtml(e.message));
       $('loginBtn').disabled = false;
@@ -176,9 +176,9 @@
   async function pollTask() {
     if (!taskId) return;
     try {
-      const data = await (await fetch('/api/token-jobs/' + taskId)).json();
+      const data = await window.readJson(await fetch('/api/token-jobs/' + encodeURIComponent(taskId)));
       if (data.status === 'done') {
-        clearInterval(pollTimer); pollTimer = null;
+        pollTimer(); pollTimer = null;
         setStep(2, 'done'); setStep(3, 'active');
         if (data.has_refresh_token) {
           showAutoResult(data);
@@ -190,17 +190,26 @@
         }
         $('loginBtn').disabled = false; $('loginBtn').textContent = '重新获取';
       } else if (data.status === 'failed') {
-        clearInterval(pollTimer); pollTimer = null;
+        pollTimer(); pollTimer = null;
         showStatus($('statusBox'), 'error', '<strong>失败：</strong>' + escapeHtml(data.message || '未知错误'));
         $('loginBtn').disabled = false; $('loginBtn').textContent = '重试';
       }
-    } catch (e) {}
+    } catch (e) {
+      if ([401, 403, 404].includes(e.status)) {
+        pollTimer(); pollTimer = null;
+        $('loginBtn').disabled = false;
+        showStatus($('statusBox'), 'error', escapeHtml(e.message));
+      } else {
+        showStatus($('statusBox'), 'waiting', '登录状态暂不可用，稍后自动重试。');
+      }
+      return false;
+    }
   }
 
   $('oauthBtn').addEventListener('click', async () => {
     $('oauthBtn').disabled = true; $('oauthBtn').innerHTML = spin + '生成链接...';
     try {
-      const data = await (await csrfFetch('/api/token-jobs', { method: 'POST' })).json();
+      const data = await window.readJson(await csrfFetch('/api/token-jobs', { method: 'POST' }));
       currentOAuthTaskId = data.task_id;
       if (data.login_url) { window.open(data.login_url, '_blank'); showStatus($('oauthStatus'), 'waiting', '请在新标签页完成授权，然后粘贴跳转 URL。'); }
     } catch (e) { showStatus($('oauthStatus'), 'error', '失败：' + escapeHtml(e.message)); }
@@ -218,7 +227,7 @@
     showStatus($('oauthStatus'), 'pending', spin + '正在验证 Token...');
     try {
       const resp = await csrfFetch('/oauth/exchange/' + currentOAuthTaskId, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ callback_url: url }) });
-      const data = await resp.json();
+      const data = await window.readJson(resp);
       if (resp.ok && data.has_refresh_token) {
         $('oauthResult').classList.remove('hidden');
         $('oauthResultStatus').innerHTML = '<span class="text-green-600 font-semibold">成功</span>';
@@ -238,8 +247,9 @@
     $('manualSaveBtn').disabled = true; $('manualSaveBtn').innerHTML = spin + '保存中...';
     try {
       const resp = await csrfFetch('/api/save-token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: token, user_id: userId }) });
-      showStatus($('manualStatus'), resp.ok ? 'success' : 'error', resp.ok ? '<strong>已保存！</strong>' : '<strong>失败</strong>');
-    } catch (e) { showStatus($('manualStatus'), 'error', '网络错误'); }
+      await window.readJson(resp);
+      showStatus($('manualStatus'), 'success', '<strong>已保存！</strong>');
+    } catch (e) { showStatus($('manualStatus'), 'error', '保存失败：' + escapeHtml(e.message)); }
     $('manualSaveBtn').disabled = false; $('manualSaveBtn').innerHTML = '保存 Token 凭证';
   });
 

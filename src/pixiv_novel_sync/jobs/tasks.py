@@ -5,13 +5,13 @@ from numbers import Number
 from typing import Any
 
 from pixiv_novel_sync.jobs.services import JobReporter, _catalog_inputs_changed, _rebuild_rescue_catalog
+from .outcome import task_outcome
+from .registry import JOB_LABELS as _TASK_LABELS
+
 
 
 def _is_addable_number(value: Any) -> bool:
     return isinstance(value, Number) and not isinstance(value, bool)
-
-from .registry import JOB_LABELS as _TASK_LABELS
-
 
 
 def _job_reporter_from_context(context: dict[str, Any]) -> JobReporter:
@@ -124,11 +124,8 @@ def _run_direct_sync_task(
     params = context.get("params", {})
     claim_finalization = context.get("claim_finalization")
     series_limit = int(params.get("limit") or settings.sync.series_sync_limit or 0)
-    users_limit = int(params.get("users_limit") or settings.sync.auto_sync_following_novels_users_limit or 0)
 
-    def add_log(level: str, message: str) -> None:
-        if manager is not None and job_id:
-            manager.add_log(str(job_id), level, message)
+    add_log = _job_reporter_from_context(context).add_log
 
     add_log("info", f"=== 开始{task_label(task_type)} ===")
     auth = PixivAuthManager(settings.pixiv)
@@ -167,21 +164,11 @@ def _run_direct_sync_task(
         if task_type == "following_users":
             return service.sync_following_lists(progress_callback=progress_callback)
         if task_type == "following_novels":
-            job = context.get("job")
-            if job is not None and job.spec.source == JobSource.SCHEDULER:
-                stats = service.sync_following_updates(progress_callback)
-            else:
-                stats = service.sync_following_novels(
-                    download_assets=settings.sync.download_assets,
-                    write_markdown=settings.sync.write_markdown,
-                    write_raw_text=settings.sync.write_raw_text,
-                    progress_callback=progress_callback,
-                    users_limit=users_limit,
-                )
+            stats = service.sync_following_updates(progress_callback=progress_callback)
         elif task_type == "subscribed_series":
-            # sync_subscribed_series 签名固定为 (progress_callback, limit)，
-            # 资源下载/写文件由内部按 settings 决定，此处无 download_assets 等参数。
-            stats = service.sync_subscribed_series(progress_callback=progress_callback, limit=series_limit)
+            job = context.get('job')
+            options = {'force_recheck': True} if job and job.spec.source in (JobSource.WEB, JobSource.CLI) else {}
+            stats = service.sync_subscribed_series(progress_callback=progress_callback, limit=series_limit, **options)
         else:
             raise RuntimeError(f"Unsupported direct sync task: {task_type}")
 
@@ -209,13 +196,9 @@ def _build_progress_callback(
     if manager is None or not job_id:
         return None
 
-    def safe_add_log(level: str, message: str) -> None:
-        if hasattr(manager, "add_log"):
-            manager.add_log(job_id, level, message)
-
-    def safe_update_progress(**kwargs: Any) -> None:
-        if hasattr(manager, "update_progress"):
-            manager.update_progress(job_id, **kwargs)
+    reporter = JobReporter(manager=manager, job_id=job_id)
+    safe_add_log = reporter.add_log
+    safe_update_progress = reporter.update_progress
 
     def on_progress(event_type: str, data: dict[str, Any]) -> None:
         if stop_requested is not None and stop_requested():
@@ -224,7 +207,7 @@ def _build_progress_callback(
         if event_type == "page":
             safe_add_log("info", f"正在获取第 {data.get('page', '?')} 页...")
         elif event_type == "rate_limit":
-            safe_add_log("warning", f"等待 {data.get('seconds', 1)} 秒")
+            safe_add_log("info", f"等待 {data.get('seconds', 1)} 秒")
         elif event_type == "phase":
             safe_update_progress(phase=data.get("phase"), message=data.get("phase"))
         elif event_type == "user_synced":
@@ -278,6 +261,7 @@ def task_label(task_type: str) -> str:
 
 
 def merge_stats(total: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    partial = task_outcome(total) == 'partial' or task_outcome(update) == 'partial'
     for key, value in update.items():
         current = total.get(key)
         if key.startswith("rescue_catalog_"):
@@ -287,15 +271,20 @@ def merge_stats(total: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]
         else:
             total[key] = value
 
+    if partial and task_outcome(total) != 'partial':
+        total['partial_result'] = True
     return total
 
 
 def _merge_saved_negative_preferences(profile: dict[str, Any], old_profile: dict[str, Any]) -> dict[str, Any]:
-    """手工排除词、回避主题保留；屏蔽标签与本轮从静音表算出的标签取并集。"""
+    """保留手工设置；上轮由静音表派生的标签仅从本轮静音表重新生成。"""
     old_neg = (old_profile or {}).get("negative_preferences") or {}
     new_neg = dict((profile or {}).get("negative_preferences") or {})
+    derived = set(old_neg.get("mute_derived_tags") or [])
+    manual = [tag for tag in old_neg.get("excluded_tags") or [] if tag not in derived]
+    new_neg["mute_derived_tags"] = [tag for tag in new_neg.get("excluded_tags") or [] if tag not in manual]
     tags: list[str] = []
-    for tag in list(old_neg.get("excluded_tags") or []) + list(new_neg.get("excluded_tags") or []):
+    for tag in manual + list(new_neg.get("excluded_tags") or []):
         text = str(tag).strip()
         if text and text not in tags:
             tags.append(text)
@@ -317,6 +306,7 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
     """
     from pixiv_novel_sync.storage_db import Database, prepare_schema
     from pixiv_novel_sync.preferences import PreferenceAnalyzer
+    from pixiv_novel_sync.ai.keyword_cache import refresh_keywords
 
     reporter = _job_reporter_from_context(context)
     stop_requested = _stop_requested_from_context(context)
@@ -328,6 +318,7 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
     try:
         prepare_schema(db)
         analyzer = PreferenceAnalyzer(db)
+        existing = db.get_default_preference_profile()
         params = context.get("params", {})
         scope = dict(params.get("scope", {}) or {})
 
@@ -356,62 +347,13 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
             result = analyzer.analyze_incremental(
                 batch_size=batch_size, max_batches=max_batches, min_text_length=min_text_length, progress=progress)
             rebuilt = analyzer.rebuild_profile_from_accumulator()
-        existing = db.get_default_preference_profile()
         stats = rebuilt.get("stats") or {}
         old_stats = (existing or {}).get("stats") or {}
-
-        def keep_refined_keywords() -> None:
-            if params.get("reset") or result.get("scope_changed"):
-                return  # 旧范围的精炼词不能泄漏进重新计算的画像，尤其是新范围为空时。
-            refined = old_stats.get("refined_keywords")
-            if isinstance(refined, list) and refined:
-                stats["refined_keywords"] = list(refined)
-                if "refined_keywords_dropped_sample" in old_stats:
-                    stats["refined_keywords_dropped_sample"] = old_stats.get("refined_keywords_dropped_sample")
-
-        # 没有新小说时不调用 AI，避免一次抖动把上一轮精炼词洗掉。
-        if existing and int(result.get("processed_this_run") or 0) == 0:
-            keep_refined_keywords()
-            reporter.add_log("info", "本次没有新小说，沿用已有精炼词")
-        else:
-            # A14-02 修复第一处：AI 清洗可能耗时数分钟，进入前先响应取消——
-            # 旧版在这里不查取消，导致「取消已被接受，任务终态是 cancelled，
-            # 画像却被清洗结果覆盖」的不一致。
-            if stop_requested is not None and stop_requested():
-                raise InterruptedError("Task stopped by user")
-            # 机械分词的 top_keywords 含大量噪声口语词，用 AI 提炼成可搜索关键词。
-            # 调用失败时沿用上一轮精炼词，不再退回未清洗的高频词。
-            try:
-                raw_keywords = [item["name"] for item in stats.get("top_keywords", [])[:80] if item.get("name")]
-                if raw_keywords:
-                    from pixiv_novel_sync.ai.service import AIWritingService
-
-                    ai_service = AIWritingService(settings.storage.db_path)
-                    try:
-                        top_tags = [item["name"] for item in stats.get("top_tags", [])[:40] if item.get("name")]
-                        cleaned = ai_service.clean_keywords(
-                            raw_keywords,
-                            tags=top_tags,
-                            is_cancelled=stop_requested,
-                        )
-                    finally:
-                        # 服务持有 Provider 连接池，用完必须显式关闭（P3 资源卫生）
-                        close_service = getattr(ai_service, "close", None)
-                        if callable(close_service):
-                            close_service()
-                    if cleaned and cleaned.get("keywords"):
-                        stats["refined_keywords"] = cleaned["keywords"]
-                        stats["refined_keywords_dropped_sample"] = cleaned.get("dropped_sample", [])
-                        reporter.add_log("info", f"AI 关键词清洗完成，提炼出 {len(cleaned['keywords'])} 个可搜索关键词")
-                    else:
-                        keep_refined_keywords()
-                        reporter.add_log("info", "未配置可用 AI 或清洗无结果，沿用已有精炼词")
-            except InterruptedError:
-                # 取消信号必须穿透清洗的兜底 except，否则任务终态与画像状态不一致
-                raise
-            except Exception as exc:
-                keep_refined_keywords()
-                reporter.add_log("warning", f"关键词清洗跳过（{exc}）")
+        fresh_scope = params.get("reset") or result.get("scope_changed")
+        result.update(refresh_keywords(
+            settings.storage.db_path, stats, {} if fresh_scope else old_stats,
+            has_new=bool(result.get("processed_this_run")), stop_requested=stop_requested, reporter=reporter,
+        ))
 
         # A14-02 修复第二处：发布默认画像是对外可见的终态副作用，与取消必须互斥。
         # 在写入前领取 FinalizationClaim——取消已接受的场合 claim 会失败，
@@ -422,10 +364,6 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
             raise InterruptedError("Task stopped by user")
 
         rebuilt["stats"] = stats
-        rebuilt["profile"] = _merge_saved_negative_preferences(
-            analyzer.build_profile(stats),
-            (existing or {}).get("profile") or {},
-        )
 
         def kept_text(key: str, default: str) -> str:
             if key in params:
@@ -440,18 +378,24 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
             "description": kept_text("description", "基于本地归档小说增量统计生成"),
             "source_scope": rebuilt["source_scope"],
             "stats": rebuilt["stats"],
-            "profile": rebuilt["profile"],
             "is_default": True,
         }
         with db.transaction() as conn:
+            if db.get_default_preference_profile() != existing:
+                raise ValueError("默认画像在分析期间已变化，保留原内容，请重新运行")
+            rebuilt["profile"] = _merge_saved_negative_preferences(
+                analyzer.build_profile(stats), (existing or {}).get("profile") or {},
+            )
+            profile_payload["profile"] = rebuilt["profile"]
             if current_rebuild is not None:
-                if db.get_default_preference_profile() != existing:
-                    raise ValueError('默认画像在重算期间已变化，保留原内容，请重新运行')
                 current_rebuild.publish(conn)
             if existing:
                 profile_id = int(existing["id"])
-                db.update_preference_profile(profile_id, profile_payload)
-                action = "更新"
+                if any(existing.get(key) != value for key, value in profile_payload.items()):
+                    db.update_preference_profile(profile_id, profile_payload)
+                    action = "更新"
+                else:
+                    action = "沿用"
             else:
                 profile_id = db.create_preference_profile(profile_payload)
                 action = "创建"
@@ -474,7 +418,7 @@ def _run_preference_analyze_task(settings: Any, context: dict[str, Any]) -> dict
 def _run_recommendation_run_task(settings: Any, context: dict[str, Any]) -> dict[str, Any]:
     """Phase 7.6: 推荐运行长任务"""
     from pixiv_novel_sync.storage_db import Database, prepare_schema
-    from pixiv_novel_sync.recommendations import RecommendationService
+    from pixiv_novel_sync.recommendations import RECOMMENDATION_BACKLOG_LIMIT, RecommendationService
 
     reporter = _job_reporter_from_context(context)
     stop_requested = _stop_requested_from_context(context)
@@ -485,14 +429,20 @@ def _run_recommendation_run_task(settings: Any, context: dict[str, Any]) -> dict
         prepare_schema(db)
         from .models import JobSource
         job = context.get("job")
+        options = {}
         if job is not None and job.spec.source == JobSource.SCHEDULER:
-            backlog = db.conn.execute(
-                "SELECT COUNT(*) FROM recommendation_items WHERE status='new' AND profile_id="
-                "(SELECT id FROM preference_profiles WHERE is_default=1 ORDER BY updated_at DESC LIMIT 1)"
-            ).fetchone()[0]
-            if backlog >= 200:
+            if stop_requested():
+                raise InterruptedError("Task stopped by user")
+            profile = db.get_default_preference_profile()
+            if not profile:
+                raise RuntimeError("需要先生成默认偏好画像")
+            backlog, expired = db.recommendation_inventory(profile["id"])
+            if expired:
+                reporter.add_log("info", f"已归档 {expired} 条超过 14 天且无反馈的未读推荐")
+            if backlog >= RECOMMENDATION_BACKLOG_LIMIT:
                 reporter.add_log("info", f"待阅读推荐已有 {backlog} 条，本轮不检索")
-                return {"backlog": backlog, "skipped_reason": "recommendation_backlog", "searched": 0}
+                return {"backlog": backlog, "expired_items": expired, "skipped_reason": "recommendation_backlog", "searched": 0}
+            options["scheduled_inventory"] = {"backlog": backlog, "expired_items": expired, "profile_id": profile["id"]}
         service = RecommendationService(db, settings)
         service.stop_requested = stop_requested
         params = context.get("params", {})
@@ -511,6 +461,7 @@ def _run_recommendation_run_task(settings: Any, context: dict[str, Any]) -> dict
                 search_plan=search_plan,
                 progress_callback=progress_callback,
                 claim_finalization=context.get("claim_finalization"),
+                **options,
             )
         except InterruptedError:
             # 用户主动取消：记录日志后向上传播，由 JobRunner 统一收口为 cancelled 终态，
@@ -523,6 +474,10 @@ def _run_recommendation_run_task(settings: Any, context: dict[str, Any]) -> dict
         # shared task log classifies completion from the outer task result.
         # Preserve usable recommendations and expose any incomplete search.
         task_result = dict(result)
+        for key in ("backlog", "expired_items", "searched", "saved", "budget_exhausted", "network_requests",
+                    "skipped_reason", "series_cache_hits", "search_ms", "series_ms", "score_ms", "publish_ms"):
+            if key in summary:
+                task_result[key] = summary[key]
         for key in ("incomplete", "aborted_reason", "truncated"):
             if summary.get(key):
                 task_result[key] = summary[key]

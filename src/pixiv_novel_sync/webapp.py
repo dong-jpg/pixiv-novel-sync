@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -20,9 +21,9 @@ import requests as http_requests
 from flask import Flask, Response, abort, g, jsonify, redirect, render_template, request, session, url_for
 
 from . import __version__
-from .illustrations import asset_urls
 from .jobs.manager import JobManager
 from .jobs.models import JobSource, JobSpec, JobState, JobStatus, JobType
+from .jobs.outcome import task_outcome as _task_log_status_for_stats
 from .jobs.runner import JobRunner
 from .jobs.tasks import execute_task
 from .oauth_helper import OAuthManager
@@ -42,25 +43,21 @@ from .web.auth_sessions import (
     session_record_is_current,
 )
 from .web.managers import AutoSyncScheduler, SettingsManager, TASK_LABELS
-from .web.managers import SCHEDULER_TASK_CONFIGS, scheduler_task_log_type
 from .web.managers import scheduler_task_priority
+from .web.removals import RemovalChanged, confirm_removal, remove_novel
 from .work_analysis.coordinator import WorkAnalysisCoordinator
 from .work_analysis.contracts import WorkAnalysisError
 from .work_analysis.executor import WorkAnalysisExecutor
 from .web.utils import (
     _oauth_task_public_payload,
-    _settings_to_dict,
     _shared_job_to_dict,
     _job_to_dict,
     _scheduler_job_spec,
     _web_job_spec,
-    _build_web_sync_job_spec,
     _safe_int,
     _restricts_to_label,
     _external_base_url,
     _check_pixiv_user_status,
-    cron_next_runs,
-    cron_runs_per_day,
 )
 
 # 经 webapp 再导出：jobs/services.py 依赖 _check_novel_status/_check_series_status，
@@ -71,6 +68,8 @@ from .web.utils import _remove_archive_files as _remove_archive_files  # noqa: F
 __all__ = ["create_app", "_check_novel_status", "_check_series_status", "_remove_archive_files"]
 
 logger = logging.getLogger(__name__)
+_PROXY_IMAGE_MAX_BYTES = 25 * 1024 * 1024
+_PROXY_IMAGE_CHUNK_SIZE = 64 * 1024
 
 # Nginx 图片缓存目录（可用环境变量覆盖，便于测试）与遍历上限
 _NGINX_CACHE_DIR_ENV = "PIXIV_NGINX_CACHE_DIR"
@@ -337,7 +336,6 @@ def _release_scheduler_owner(key: str, scheduler: AutoSyncScheduler) -> None:
 
 # task_logs 里表示「跑了但没跑完」的终态。前端 dashboard_logs.html 已把它渲染成
 # 黄色「部分完成」，这里复用同一取值。
-_TASK_LOG_STATUS_PARTIAL = "partial"
 
 # 单条任务日志的 stats 体积上限。生产实测 recommendation_run 每轮往 stats 里写
 # 351 KB（整个候选列表连正文摘要），100 行日志合计 6.42 MB，均值 67 KB/行——而这些
@@ -390,47 +388,16 @@ def _prune_stats_for_log(stats: dict[str, Any] | None) -> dict[str, Any] | None:
     return pruned
 
 
-def _task_log_status_for_stats(stats: dict[str, Any] | None) -> str:
-    """按任务 stats 判定写进 task_logs 的终态。
-
-    生产事故：状态检查被限流熔断，只检查了 30/800 篇就中止，任务日志里却仍是绿色
-    「成功」，运维根本看不出这轮几乎什么都没查。凡是 stats 里带 ``aborted_reason``
-    （熔断中止）或 ``truncated``（分页触顶）的，一律记 ``partial``，让它在任务日志里
-    显示成黄色「部分完成」。
-
-    ``incomplete`` 单独出现时也算 ``partial``——它是兜底信号，宁可误报黄色也不能漏。
-    唯一的例外是同时带 ``rotation_pending``：那表示「跑不完是设计如此」（关注作者按
-    ``user_last_synced`` 轮转，256 人 ÷ 每轮 5 人，全圈约 12.8 天；每作者配额同理），
-    这种轮次记 ``succeeded``。否则最大的那个任务永远是黄色，真正的截断和熔断反而被
-    淹没在里面——黄色必须稀有才有意义。
-
-    注意方向不能反：新增的 ``stats["incomplete"] = True`` 站点默认仍然是 ``partial``，
-    只有显式标了 ``rotation_pending`` 才降级。``tests/test_sync_engine_incremental.py``
-    会 grep 源码，确保每个 ``incomplete`` 站点都伴随 ``truncated`` / ``aborted_reason``
-    / ``rotation_pending`` 之一，不让"沉默的绿色"重新长出来。
-
-    ``remaining`` / ``users_remaining`` 等是常规轮转字段（分批检查本来就有剩余），
-    不能作为判定依据，否则每一轮都会变成 partial。
-    """
-    if not isinstance(stats, dict):
-        return JobStatus.SUCCEEDED.value
-    # 单本抓取失败也属于真实缺口，不能被正常轮转的 rotation_pending 掩盖。
-    if stats.get("aborted_reason") or stats.get("truncated") or stats.get("failed", 0):
-        return _TASK_LOG_STATUS_PARTIAL
-    if stats.get("incomplete") and not stats.get("rotation_pending"):
-        return _TASK_LOG_STATUS_PARTIAL
-    return JobStatus.SUCCEEDED.value
-
-
 def _refresh_rescue_chapters(db: Database, chapter_ids: list[int] | tuple[int, ...]) -> None:
     """刷新系列解绑影响的每个章节。
 
     ``delete_series`` 会保留章节记录并返回章节 ID。Web 层必须消费这些 ID，
-    让每个章节立即重新分类（包括历史父系列关系）。重复 ID 会被忽略，首次
-    出现的顺序保持不变。
+    让每个章节立即重新分类（包括历史父系列关系）。所有章节合并为一次范围
+    刷新：逐章刷新会让同一系列被重建 N 次。重复 ID 会被忽略。
     """
-    for novel_id in dict.fromkeys(int(value) for value in chapter_ids):
-        db.refresh_rescue_item("novel", novel_id)
+    novel_ids = list(dict.fromkeys(int(value) for value in chapter_ids))
+    if novel_ids:
+        db.refresh_rescue_scope(novel_ids=novel_ids)
 
 
 def _get_or_create_scheduler_owner(
@@ -484,6 +451,20 @@ def create_app(
     start_scheduler: bool | None = None,
 ) -> Flask:
     app = Flask(__name__, template_folder="templates")
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024**2
+
+    @app.before_request
+    def check_request_size():
+        if request.endpoint == "preflight_ai_agent":
+            return None
+        limit = request.max_content_length
+        if limit is not None and request.content_length is not None and request.content_length > limit:
+            abort(413)
+
+    @app.errorhandler(413)
+    def request_body_too_large(_error):
+        return _api_error("请求体超过允许大小", 413, {"max_bytes": request.max_content_length})
+
     # 修改 Jinja2 变量分隔符，避免与 Vue 3 的 {{ }} 冲突
     app.jinja_env.variable_start_string = "{["
     app.jinja_env.variable_end_string = "]}"
@@ -801,12 +782,11 @@ def create_app(
             auto_sync_scheduler.cancel_task = work_coordinator.cancel_shared_job
     app.extensions["work_analysis_coordinator"] = work_coordinator
 
-    try:
-        work_coordinator.startup_recover()
-    except Exception:
-        # The coordinator remains closed to admission until an explicit
-        # startup retry succeeds; other dashboard features stay available.
-        logger.warning("Work analysis startup recovery unavailable")
+    if new_work_owner:
+        try:
+            work_coordinator.startup_recover()
+        except Exception:
+            logger.warning("Work analysis startup recovery unavailable")
 
     def close_work_analysis_owner():
         # Application/process teardown only, never an HTTP auto-sync action.
@@ -1057,11 +1037,20 @@ def create_app(
             response.headers["Expires"] = "0"
         return response
 
+    script_versions = {
+        'js/' + asset.name: hashlib.sha256(asset.read_bytes().replace(b'\r\n', b'\n')).hexdigest()[:12]
+        for asset in (Path(app.static_folder) / 'js').glob('*.js')
+    }
+
     @app.after_request
     def _cache_versioned_static(response):
-        # base.html 的 CSS 与本地 Vue 使用带版本的 URL，内容变化时更新版本，可以长缓存。
-        # Flask 默认给静态文件 no-cache，每次翻页都会为阻塞渲染的资源多等一个往返。
-        if request.endpoint == "static" and request.args.get("v") and response.status_code == 200:
+        if request.endpoint != 'static' or response.status_code != 200:
+            return response
+        filename = request.view_args['filename']
+        version = request.args.get('v')
+        if filename.startswith('js/') and (not version or version != script_versions.get(filename)):
+            response.headers['Cache-Control'] = 'private, no-store'
+        elif version:
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
@@ -1110,19 +1099,25 @@ def create_app(
             auto_sync_scheduler.preference_learning_admission = preference_admission
 
     if new_learning_owner:
-        try:
+        def recover_learning():
             preference_service.startup_recover()
             library_service.startup_recover()
             preference_admission.ready = True
-        except Exception:
-            logger.warning("Preference learning startup recovery unavailable")
+            work_coordinator.set_discovery_hook(discover_learning, probe_idle=True)
 
         def discover_learning(reason=None):
+            if not preference_admission.ready:
+                if reason == "scheduler_tick" and shared_job_manager.shared_admission_is_idle():
+                    recover_learning()
+                return
             preference_admission.tick()
             library_service.tick(reason)
 
-        if preference_admission.ready:
+        try:
+            recover_learning()
+        except Exception:
             work_coordinator.set_discovery_hook(discover_learning)
+            logger.warning("Preference learning startup recovery unavailable")
 
     def ensure_learning_scheduler():
         auto_sync_scheduler.start()
@@ -1131,8 +1126,7 @@ def create_app(
     register_preference_learning_routes(
         app, preference_service, library_service, ensure_scheduler=ensure_learning_scheduler,
         profile_control=preference_admission.control,
-        admission_available=lambda: (preference_admission.ready and work_coordinator._recovered
-                                    and not work_coordinator._closed),
+        admission_available=lambda: preference_admission.ready and work_coordinator.admission_ready,
     )
 
     from .preference_web import register_preference_routes
@@ -1248,14 +1242,50 @@ def create_app(
             }
             current_settings = settings_manager.load(env_path=env_path)
             proxies = {"http": current_settings.pixiv.proxy, "https": current_settings.pixiv.proxy} if current_settings.pixiv.proxy else None
-            resp = http_requests.get(url, headers=headers, timeout=15, verify=current_settings.pixiv.verify_ssl, proxies=proxies, allow_redirects=False)
+            resp = http_requests.get(url, headers=headers, timeout=15, verify=current_settings.pixiv.verify_ssl, proxies=proxies, allow_redirects=False, stream=True)
             # 不跟随 3xx：跟随重定向会让本端点变成开放代理（跳到非 pximg 域）。
             # 其余非 200 也不把上游错误体当图片回给前端。
             if resp.status_code != 200:
+                resp.close()
                 return Response(f"Upstream returned {resp.status_code}", status=502)
-            out = Response(resp.content, content_type=resp.headers.get("Content-Type", "image/jpeg"))
-            # requests 已按 Content-Encoding 解压 content；上游 Content-Length
-            # 是压缩后的长度，转发会截断图片或让浏览器等待不存在的尾部。
+            content_length = resp.headers.get("Content-Length")
+            try:
+                declared_size = int(content_length) if content_length is not None else None
+            except (TypeError, ValueError):
+                declared_size = None
+            if declared_size is not None and declared_size > _PROXY_IMAGE_MAX_BYTES:
+                resp.close()
+                return Response("Upstream image is too large", status=502)
+
+            upstream_closed = False
+
+            def close_upstream():
+                nonlocal upstream_closed
+                if not upstream_closed:
+                    upstream_closed = True
+                    resp.close()
+
+            def stream_image():
+                total_size = 0
+                try:
+                    for chunk in resp.iter_content(chunk_size=_PROXY_IMAGE_CHUNK_SIZE):
+                        if not chunk:
+                            continue
+                        remaining = _PROXY_IMAGE_MAX_BYTES - total_size
+                        if len(chunk) > remaining:
+                            if remaining:
+                                yield chunk[:remaining]
+                            logger.warning("图片代理上游响应超过 %s 字节，已截断：%s", _PROXY_IMAGE_MAX_BYTES, url)
+                            return
+                        total_size += len(chunk)
+                        yield chunk
+                except Exception:
+                    logger.exception("图片代理流式读取失败：%s", url)
+                finally:
+                    close_upstream()
+
+            out = Response(stream_image(), content_type=resp.headers.get("Content-Type", "image/jpeg"))
+            out.call_on_close(close_upstream)
             if resp.headers.get("Cache-Control"):
                 out.headers["Cache-Control"] = resp.headers["Cache-Control"]
             return out
@@ -1273,34 +1303,6 @@ def create_app(
     @app.get("/dashboard")
     def dashboard_home():
         return render_template("dashboard.html")
-
-    @app.get("/dashboard/follows")
-    def dashboard_follows_page():
-        return render_template("dashboard_follows.html")
-
-    @app.get("/dashboard/novels")
-    def dashboard_novels_page():
-        return render_template("dashboard_novels.html")
-
-    @app.get("/dashboard/novels/<int:novel_id>")
-    def dashboard_novel_detail_page(novel_id: int):
-        return render_template("dashboard_novel_detail.html", novel_id=novel_id)
-
-    # 设置页已拆成四个一级页面：同步 / 模型 / Agent / 系统。
-    # 只有 sync 与 system 两页的表单落到 config.yaml（见 SETTINGS_SECTIONS），
-    # models / agents 两页的配置存在数据库里，走 ai_web.py 自己的端点。
-    _SETTINGS_PAGES = ("sync", "models", "agents", "system")
-
-    @app.get("/dashboard/settings")
-    def dashboard_settings_page():
-        # 旧书签与旧的 #hash 链接一律落到同步页
-        return redirect("/dashboard/settings/sync")
-
-    @app.get("/dashboard/settings/<section>")
-    def dashboard_settings_section_page(section: str):
-        if section not in _SETTINGS_PAGES:
-            abort(404)
-        return render_template(f"dashboard_settings_{section}.html")
 
     @app.get("/dashboard/logs")
     def dashboard_logs_page():
@@ -1430,13 +1432,12 @@ def create_app(
             current_user = db.get_user_summary(current_settings.pixiv.user_id)
         finally:
             db.close()
-        latest_job = shared_job_manager.latest_job()
+        latest_job = shared_job_manager.current_job()
         return jsonify(
             {
                 "user_id": current_settings.pixiv.user_id,
                 "current_user": current_user,
                 "sync_enabled": current_settings.sync.enabled,
-                "initial_manual_only": current_settings.sync.initial_manual_only,
                 "bookmark_restricts": current_settings.sync.bookmark_restricts,
                 "bookmark_restricts_label": _restricts_to_label(current_settings.sync.bookmark_restricts),
                 "max_items_per_run": current_settings.sync.max_items_per_run,
@@ -1449,46 +1450,6 @@ def create_app(
             }
         )
 
-    @app.get("/api/dashboard/follows")
-    def dashboard_follows():
-        current_settings = settings_manager.load(env_path=env_path)
-        page = max(_safe_int(request.args.get("page", 1), 1), 1)
-        page_size = 10
-        db = _open_database(current_settings)
-        try:
-            from .sync.following_snapshot import known_following_members
-            members = known_following_members(db, current_settings.pixiv.user_id)
-            if members is None:
-                return jsonify({"error": "请先同步完整关注名单"}), 409
-            payload = db.list_followed_users(member_ids=set(members), page=page, page_size=page_size)
-        finally:
-            db.close()
-        return jsonify(payload)
-
-    @app.get("/api/dashboard/novels")
-    def dashboard_novels():
-        current_settings = settings_manager.load(env_path=env_path)
-        page = max(_safe_int(request.args.get("page", 1), 1), 1)
-        page_size = min(max(_safe_int(request.args.get("page_size", 10), 10), 1), 100)
-        category = str(request.args.get("category", "all") or "all").strip().lower()
-        if category not in {"all", "bookmark", "following"}:
-            category = "all"
-        search = str(request.args.get("search", "") or "").strip()
-        sort = str(request.args.get("sort", "") or "").strip()
-        if sort not in {"", "updated_desc", "bookmarks_desc", "views_desc"}:
-            sort = ""
-        db = _open_database(current_settings)
-        try:
-            if category == "bookmark":
-                payload = db.list_bookmark_novels(page=page, page_size=page_size, search=search, sort=sort)
-            elif category == "following":
-                payload = db.list_following_series(page=page, page_size=page_size, search=search, sort=sort)
-            else:
-                payload = db.list_recent_novels(page=page, page_size=page_size, category="all", search=search, sort=sort)
-        finally:
-            db.close()
-        return jsonify(payload)
-
     def _utf8_json(payload: Any) -> Response:
         """不把汉字转成 \\uXXXX 的 JSON 响应，给正文/日志这类以中文为主的大响应用。
 
@@ -1500,24 +1461,8 @@ def create_app(
             mimetype="application/json",
         )
 
-    @app.get("/api/dashboard/novels/<int:novel_id>")
-    def dashboard_novel_detail(novel_id: int):
-        current_settings = settings_manager.load(env_path=env_path)
-        db = _open_database(current_settings)
-        try:
-            payload = db.get_novel_detail(novel_id)
-            if payload is not None:
-                payload["illustrations"] = asset_urls(db, novel_id)
-                payload["rescue"] = db.evaluate_rescue_novel(novel_id)
-        finally:
-            db.close()
-        if payload is None:
-            return jsonify({"error": "novel not found"}), 404
-        # text_markdown = 标题/作者/简介 + 同一份正文；阅读页只在 text_raw 为空时才用它，
-        # 两份都发等于把整本书传两遍（审查 2026-10-28 性能 P3）
-        if payload.get("text_raw"):
-            payload["text_markdown"] = None
-        return _utf8_json(payload)
+    from .web.library import register_library_routes
+    register_library_routes(app, current_settings_for_routes, _open_database, _utf8_json)
 
     from .web.reading_progress import register_reading_progress_routes
     register_reading_progress_routes(
@@ -1525,82 +1470,6 @@ def create_app(
 
     from .web.epub import register_epub_routes
     register_epub_routes(app, lambda: settings_manager.load(env_path=env_path), _open_database, FileStorage)
-
-    @app.get("/api/dashboard/series/<int:series_id>")
-    def dashboard_series_detail(series_id: int):
-        current_settings = settings_manager.load(env_path=env_path)
-        db = _open_database(current_settings)
-        try:
-            payload = db.get_series_detail(series_id)
-            if payload is not None:
-                payload["rescue"] = db.evaluate_rescue_series(series_id)
-        finally:
-            db.close()
-        if payload is None:
-            return jsonify({"error": "series not found"}), 404
-        return jsonify(payload)
-
-    @app.get("/dashboard/series/<int:series_id>")
-    def dashboard_series_detail_page(series_id: int):
-        return render_template("dashboard_series_detail.html", series_id=series_id)
-
-    @app.get("/api/dashboard/users")
-    def dashboard_users():
-        current_settings = settings_manager.load(env_path=env_path)
-        page = max(_safe_int(request.args.get("page", 1), 1), 1)
-        page_size = 12
-        status = str(request.args.get("status", "all") or "all").strip().lower()
-        if status not in {"all", "normal", "suspended", "cleared", "no_novels", "unknown"}:
-            status = "all"
-        search = str(request.args.get("search", "") or "").strip()
-        db = _open_database(current_settings)
-        try:
-            from .sync.following_snapshot import known_following_members
-            members = known_following_members(db, current_settings.pixiv.user_id)
-            scope = request.args.get("scope", "all")
-            if scope not in ("all", "following"):
-                return jsonify({"error": "无效作者范围"}), 400
-            if scope == "following" and members is None:
-                return jsonify({"error": "请先同步完整关注名单"}), 409
-            payload = db.list_users(page=page, page_size=page_size, status=status, search=search,
-                                    member_ids=set(members) if scope == "following" else None)
-            for item in payload["items"]:
-                item["following_scopes"] = members.get(item["user_id"], []) if members is not None else None
-        finally:
-            db.close()
-        return jsonify(payload)
-
-    @app.get("/api/dashboard/users/<int:user_id>")
-    def dashboard_user_detail(user_id: int):
-        current_settings = settings_manager.load(env_path=env_path)
-        db = _open_database(current_settings)
-        try:
-            payload = db.get_user_detail(user_id)
-        finally:
-            db.close()
-        if payload is None:
-            return jsonify({"error": "user not found"}), 404
-        return jsonify(payload)
-
-    @app.get("/dashboard/users/<int:user_id>")
-    def dashboard_user_detail_page(user_id: int):
-        return render_template("dashboard_user_detail.html", user_id=user_id)
-
-    @app.get("/api/dashboard/users/<int:user_id>/novels")
-    def dashboard_user_novels(user_id: int):
-        current_settings = settings_manager.load(env_path=env_path)
-        page = max(_safe_int(request.args.get("page", 1), 1), 1)
-        page_size = 10
-        category = request.args.get("category", "all")
-        db = _open_database(current_settings)
-        try:
-            if category == "series":
-                payload = db.list_user_series(user_id, page=page, page_size=page_size)
-            else:
-                payload = db.list_user_novels(user_id, page=page, page_size=page_size, category=category)
-        finally:
-            db.close()
-        return jsonify(payload)
 
     @app.post("/api/dashboard/users/<int:user_id>/check")
     def check_user_status(user_id: int):
@@ -1631,11 +1500,6 @@ def create_app(
             return _submit_failure(exc, 500)
         return jsonify({"ok": True, "job_id": job.job_id, "job": _shared_job_to_dict(job)})
 
-    @app.get("/api/dashboard/settings")
-    def dashboard_settings():
-        current_settings = settings_manager.load(env_path=env_path)
-        return jsonify(_settings_to_dict(current_settings))
-
     def _save_settings(payload: dict[str, Any], section: str | None = None) -> dict[str, Any]:
         before = settings_manager.load(env_path=env_path)
         saved = settings_manager.save_sync_settings(payload, section=section)
@@ -1643,350 +1507,11 @@ def create_app(
         auto_sync_scheduler.refresh_changed_schedules(before, after)
         return saved
 
-    @app.post("/api/dashboard/settings")
-    def dashboard_settings_save():
-        payload = request.get_json(silent=True) or {}
-        try:
-            saved = _save_settings(payload)
-        except Exception as exc:
-            return _api_error("保存设置失败", detail=str(exc))
-        return jsonify({"ok": True, "message": "设置已保存", "sync": saved})
+    from .web.settings_routes import register_settings_routes
+    register_settings_routes(app, current_settings_for_routes, _save_settings, _api_error)
 
-    @app.put("/api/dashboard/settings/<section>")
-    def dashboard_settings_save_section(section: str):
-        """按分区保存：payload 里只有本区字段会被采纳，别区字段沿用磁盘上的旧值。
-
-        拆页后每页表单只含自己那一区，走全量端点会把没加载的字段写成默认值。
-        未知分区由 save_sync_settings 抛 ValueError，这里统一按 400 返回。
-        """
-        payload = request.get_json(silent=True) or {}
-        try:
-            saved = _save_settings(payload, section=section)
-        except Exception as exc:
-            return _api_error("保存设置失败", detail=str(exc))
-        return jsonify({"ok": True, "message": "设置已保存", "sync": saved})
-
-    @app.post("/api/dashboard/settings/cron-preview")
-    def dashboard_settings_cron_preview():
-        """校验 cron 表达式并给出接下来几次触发时刻（保存前预览）。
-
-        非法表达式返回 200 + valid=False：这是校验结果，不是请求错误。
-        必须让界面能区分「合法、下次是 X」与「解析不了、调度器会静默回落到按
-        interval 跑」——后者是最难发现的偏差（写错 cron 不会报任何错）。
-        """
-        body = request.get_json(silent=True) or {}
-        expr = str(body.get("cron") or "").strip()
-        tz_name = str(body.get("timezone") or "UTC")
-        count = max(1, min(_safe_int(body.get("count"), 5), 10))
-
-        from zoneinfo import ZoneInfo
-
-        tz_candidate = tz_name.strip() or "UTC"
-        try:
-            ZoneInfo(tz_candidate)
-        except Exception:
-            timezone_valid = False
-            effective_timezone = "UTC"
-        else:
-            timezone_valid = True
-            effective_timezone = tz_candidate
-        tz_fields = {
-            "timezone": tz_name,
-            "timezone_valid": timezone_valid,
-            "effective_timezone": effective_timezone,
-        }
-
-        # 合法表达式最长也就几十个字符；超长输入直接判非法，免得把大列表交给 croniter
-        if len(expr) > 200:
-            return jsonify(
-                {
-                    "ok": True,
-                    "data": {
-                        "valid": False,
-                        "empty": False,
-                        "falls_back_to_interval": True,
-                        "next_runs": [],
-                        "runs_per_day": None,
-                        **tz_fields,
-                    },
-                }
-            )
-
-        runs = cron_next_runs(expr, effective_timezone, count) if expr else None
-        if runs is None:
-            return jsonify(
-                {
-                    "ok": True,
-                    "data": {
-                        "valid": False,
-                        "empty": not expr,
-                        # 空表达式与非法表达式的后果相同（都按 interval 跑），
-                        # 但文案不同，所以两个标记都给出去。
-                        "falls_back_to_interval": True,
-                        "next_runs": [],
-                        "runs_per_day": None,
-                        **tz_fields,
-                    },
-                }
-            )
-
-        from datetime import datetime as _datetime
-
-        tz = ZoneInfo(effective_timezone)
-        return jsonify(
-            {
-                "ok": True,
-                "data": {
-                    "valid": True,
-                    "empty": False,
-                    "falls_back_to_interval": False,
-                    "next_runs": [
-                        _datetime.fromtimestamp(run, tz).isoformat() for run in runs
-                    ],
-                    "runs_per_day": cron_runs_per_day(expr, effective_timezone),
-                    **tz_fields,
-                },
-            }
-        )
-
-    @app.post("/api/dashboard/sync/cancel")
-    def dashboard_sync_cancel():
-        """取消手动同步任务。定时任务仍走 /api/dashboard/auto-sync/stop-task。"""
-        job_id = (request.args.get("job_id") or "").strip()
-        if not job_id:
-            payload = request.get_json(silent=True) or {}
-            job_id = str(payload.get("job_id") or "").strip()
-        if not job_id:
-            latest = shared_job_manager.latest_job()
-            job_id = latest.job_id if latest is not None else ""
-        if not job_id:
-            return _api_error("没有可取消的任务", 404)
-        try:
-            accepted = work_coordinator.cancel_shared_job(job_id)
-        except WorkAnalysisError as error:
-            return _api_error(error.code, error.status)
-        if not accepted:
-            return _api_error("任务不存在、已结束，或正在收尾", 409)
-        return jsonify({"ok": True, "job_id": job_id, "message": "已请求取消"})
-
-    @app.post("/api/dashboard/sync/start")
-    def dashboard_sync_start():
-        current_settings = settings_manager.load(env_path=env_path)
-        spec = _build_web_sync_job_spec(current_settings)
-
-        try:
-            job = work_coordinator.request_sync(spec, current_settings, "manual", "全量手动同步")
-        except Exception as exc:
-            return _submit_failure(exc)
-        return jsonify({"ok": True, "message": job.message, "job": _shared_job_to_dict(job)})
-
-    @app.get("/api/dashboard/sync/status")
-    def dashboard_sync_status():
-        job_id = request.args.get("job_id", "").strip()
-        shared_job = shared_job_manager.get_job(job_id) if job_id else shared_job_manager.latest_job()
-        if shared_job is not None:
-            return jsonify({"job": _shared_job_to_dict(shared_job)})
-        return jsonify({"job": None})
-
-    @app.post("/api/dashboard/sync/<task_type>")
-    def dashboard_sync_single(task_type: str):
-        """手动触发单个同步任务
-
-        这张表必须覆盖 SCHEDULER_TASK_CONFIGS 里的每个任务（按 task_logs 的
-        task_type 命名）：改完配置得能立刻手动跑一次验证，否则只能干等下一个周期。
-        tests/test_settings_sections.py 会逐个 POST 检查覆盖面。
-        """
-        task_map = {
-            "bookmark": ("bookmark", "同步收藏"),
-            "following_users": ("following_users", "同步关注用户"),
-            "following_novels": ("following_novels", "同步关注小说"),
-            # 前端按钮发的是下划线形式，而专门的追更系列路由是连字符的
-            # /api/dashboard/sync/subscribed-series，缺这个键就必然 400。
-            "subscribed_series": ("subscribed_series", "同步追更系列"),
-            "user_status": ("user_status", "检查用户状态"),
-            "novel_status": ("novel_status", "检查小说状态"),
-            "series_status": ("series_status", "检查系列状态"),
-            "user_backup": ("user_backup", "全量备份关注用户小说"),
-            "pending_deletion_detection": (
-                "pending_deletion_detection",
-                "检测取消收藏/追更",
-            ),
-            "preference_analyze": ("preference_analyze", "增量分析本地偏好"),
-            "recommendation_run": ("recommendation_run", "生成推荐"),
-        }
-
-        if task_type not in task_map:
-            return _api_error("不支持的任务类型")
-        
-        internal_type, task_name = task_map[task_type]
-        current_settings = settings_manager.load(env_path=env_path)
-        try:
-            spec = _web_job_spec([internal_type])
-            job = work_coordinator.request_sync(spec, current_settings, internal_type, task_name)
-        except Exception as exc:
-            return _submit_failure(exc)
-        message = "任务已排队，等待共享执行槽" if job.shared_waiting else "任务已启动"
-        return jsonify({"ok": True, "message": message, "job": _shared_job_to_dict(job)})
-
-    @app.post("/api/dashboard/sync/subscribed-series")
-    def dashboard_sync_subscribed_series():
-        current_settings = settings_manager.load(env_path=env_path)
-
-        # 从请求体获取 limit 参数
-        req_data = request.get_json(silent=True) or {}
-        limit = int(req_data.get("limit", 0) or 0)
-
-        try:
-            spec = _web_job_spec(["subscribed_series"], params={"limit": limit})
-            job = work_coordinator.request_sync(
-                spec, current_settings, "subscribed_series", "同步追更系列",
-                progress={"series_limit": limit},
-            )
-        except Exception as exc:
-            return _submit_failure(exc)
-        message = "任务已排队，等待共享执行槽" if job.shared_waiting else "任务已启动"
-        return jsonify({"ok": True, "message": message, "job": _shared_job_to_dict(job)})
-
-    @app.get("/api/dashboard/auto-sync/status")
-    def auto_sync_status():
-        """获取定时同步状态"""
-        status = auto_sync_scheduler.get_status()
-        # 如果有当前正在执行的任务，获取任务详情
-        if status.get("current_task_job_id"):
-            job = shared_job_manager.get_job(status["current_task_job_id"])
-            if job:
-                status["current_job"] = _job_to_dict(job)
-        return jsonify(status)
-
-    @app.get("/api/dashboard/auto-sync/budget")
-    def auto_sync_budget():
-        """调度预算聚合：每个任务的优先级、频率、上一轮耗时与预估每日占用。
-
-        设置页的调度表要回答「这个任务每天要占掉多少时间」。预算 = 单轮耗时 × 每天
-        触发次数，其中次数按当前 cron 现算（cron 一改，观测窗口里的历史总时长立刻
-        失真），cron 解析不了时按 interval 折算——与调度器静默回落的行为保持一致。
-
-        耗时来自 task_logs：前端不该去翻分页的 /api/dashboard/logs（20 条一页，11 个
-        任务凑不齐一轮），也不该自己实现 cron 解析。
-        """
-        days = max(1, min(_safe_int(request.args.get("days"), 3), 30))
-        current_settings = settings_manager.load(env_path=env_path)
-        sync_settings = current_settings.sync
-        tz_name = getattr(sync_settings, "auto_sync_timezone", "UTC") or "UTC"
-
-        try:
-            db = _open_database(current_settings)
-            try:
-                history = db.get_task_duration_stats(days=days)
-            finally:
-                db.close()
-        except Exception as exc:
-            logger.warning("读取调度耗时统计失败：%s", exc)
-            history = {}
-
-        tasks: dict[str, Any] = {}
-        total_estimated = 0.0
-        for config in SCHEDULER_TASK_CONFIGS:
-            name = str(config["name"])
-            log_type = scheduler_task_log_type(name)
-            stats = history.get(log_type, {})
-            cron_expr = str(getattr(sync_settings, config["cron_setting"], "") or "").strip()
-            interval_hours = _safe_int(getattr(sync_settings, config["interval_setting"], 0), 0)
-
-            runs_per_day = cron_runs_per_day(cron_expr, tz_name) if cron_expr else None
-            cron_valid = runs_per_day is not None
-            schedule_source = "cron" if cron_valid else "interval"
-            if not cron_valid:
-                # cron 为空或解析失败都落到 interval，这正是调度器的行为
-                runs_per_day = round(24.0 / interval_hours, 4) if interval_hours > 0 else None
-
-            # 优先用最近一轮的实测耗时；只有历史里没有终态记录时才退回均值
-            reference = stats.get("last_duration_seconds")
-            if reference is None:
-                reference = stats.get("avg_duration_seconds")
-            estimated = (
-                round(runs_per_day * float(reference), 2)
-                if runs_per_day is not None and reference is not None
-                else None
-            )
-
-            enabled = bool(getattr(sync_settings, config["setting_check"], False))
-            if enabled and estimated:
-                total_estimated += estimated
-
-            tasks[name] = {
-                "task_type": log_type,
-                "label": TASK_LABELS.get(log_type, log_type),
-                "enabled": enabled,
-                "priority": int(config.get("priority", 3)),
-                "preemptible": bool(config.get("preemptible", False)),
-                "cron": cron_expr,
-                "cron_valid": cron_valid,
-                "interval_hours": interval_hours,
-                "schedule_source": schedule_source,
-                "runs_per_day": runs_per_day,
-                "runs": int(stats.get("runs", 0) or 0),
-                "last_status": stats.get("last_status"),
-                "last_started_at": stats.get("last_started_at"),
-                "last_duration_seconds": stats.get("last_duration_seconds"),
-                "avg_duration_seconds": (
-                    round(float(stats["avg_duration_seconds"]), 2)
-                    if stats.get("avg_duration_seconds") is not None
-                    else None
-                ),
-                # 观测值：窗口内实际累计耗时摊到每天，与预估值对照能看出排布是否失真
-                "observed_daily_seconds": (
-                    round(float(stats.get("total_duration_seconds", 0.0)) / days, 2)
-                    if stats.get("runs")
-                    else None
-                ),
-                "estimated_daily_seconds": estimated,
-            }
-
-        return jsonify(
-            {
-                "ok": True,
-                "days": days,
-                "timezone": tz_name,
-                "day_seconds": 86400,
-                "tasks": tasks,
-                "total_estimated_daily_seconds": round(total_estimated, 2),
-                # 占空比：所有启用任务的每日预算 / 一天。共用一个执行槽，所以这个比例
-                # 直接就是「唯一那个 job 槽的忙碌程度」。
-                "total_duty_ratio": round(total_estimated / 86400.0, 6),
-            }
-        )
-
-    @app.post("/api/dashboard/auto-sync/toggle")
-    def auto_sync_toggle():
-        """切换定时同步开关"""
-        data = request.get_json(silent=True) or {}
-        enabled = data.get("enabled")
-        if enabled is None:
-            return jsonify({"error": "missing enabled parameter"}), 400
-        enabled = bool(enabled)
-        if settings_manager.config_path:
-            settings_manager.set_auto_sync_enabled(enabled)
-        else:
-            settings_manager.invalidate()
-
-        if enabled:
-            auto_sync_scheduler.start()
-        elif library_service is not None and library_service.enabled():
-            # The same scheduler also admits explicitly enabled library analysis.
-            # Its loop checks auto_sync_enabled before considering any sync task.
-            auto_sync_scheduler.start()
-        else:
-            auto_sync_scheduler.stop()
-
-        return jsonify({"ok": True, "enabled": enabled})
-    
-    @app.post("/api/dashboard/auto-sync/stop-task")
-    def auto_sync_stop_task():
-        """停止当前正在执行的定时任务"""
-        if auto_sync_scheduler.stop_current_task():
-            return jsonify({"ok": True, "message": "正在停止当前任务"})
-        return jsonify({"ok": False, "message": "当前没有正在执行的定时任务"})
+    from .web.sync_routes import register_sync_routes
+    register_sync_routes(app, current_settings_for_routes, settings_manager, _open_database, _api_error, _submit_failure)
 
     @app.get("/api/dashboard/logs")
     def get_logs():
@@ -2108,11 +1633,10 @@ def create_app(
         current_settings = settings_manager.load(env_path=env_path)
         db = _open_database(current_settings)
         try:
-            archive_refs = db.list_novel_archive_refs(novel_ids=[novel_id])
-            archive_cleanup = _remove_archive_files_atomic(
-                current_settings, archive_refs, lambda: db.delete_novel(novel_id)
-            )
+            archive_cleanup = remove_novel(db, current_settings, novel_id, _remove_archive_files_atomic)
             return jsonify({"ok": True, "message": "小说已删除", "archive_cleanup": archive_cleanup})
+        except RemovalChanged as exc:
+            return _api_error(str(exc), 409)
         except Exception as exc:
             return jsonify({"error": str(exc)}), 500
         finally:
@@ -2194,62 +1718,21 @@ def create_app(
     def confirm_pending_deletion(deletion_id: int):
         current_settings = settings_manager.load(env_path=env_path)
         db = _open_database(current_settings)
-        trash: _ArchiveTrash | None = None
         try:
-            preview = db.conn.execute(
-                "SELECT item_type, item_id FROM pending_deletions WHERE id = ? AND status = 'pending'",
-                (deletion_id,),
-            ).fetchone()
-            if preview is None:
-                return jsonify({"error": "记录不存在或已处理"}), 404
-            item_type = preview["item_type"]
-            item_id = int(preview["item_id"])
-            if item_type == "novel":
-                archive_refs = db.list_novel_archive_refs(novel_ids=[item_id])
-            elif item_type == "series":
-                archive_refs = db.list_novel_archive_refs(series_id=item_id)
-            else:
-                archive_refs = []
-            # 文件先离开原位，再开写事务。搬文件时不持有 SQLite 写锁。
-            trash = _ArchiveTrash(current_settings, archive_refs)
-            trash.stage()
-            with db.transaction():
-                record = db.confirm_pending_deletion(deletion_id)
-                if record is None:
-                    raise LookupError("记录不存在或已处理")
-                if item_type == "novel":
-                    db.delete_novel(item_id)
-                elif item_type == "series":
-                    current_chapter_rows = db.conn.execute(
-                        "SELECT novel_id FROM novels WHERE series_id = ? ORDER BY novel_id",
-                        (item_id,),
-                    ).fetchall()
-                    current_chapter_ids = [int(row["novel_id"]) for row in current_chapter_rows]
-                    affected_chapter_ids = db.delete_series(item_id)
-                    for novel_id in current_chapter_ids:
-                        db.delete_novel(novel_id)
-                    _refresh_rescue_chapters(db, affected_chapter_ids)
-            archive_cleanup = trash.commit()
-            return jsonify({"ok": True, "message": "已确认删除", "archive_cleanup": archive_cleanup})
+            expected = request.args.get('remove_count')
+            if expected is not None and (not expected.isdecimal() or len(expected) > 10):
+                return _api_error('移除数量无效')
+            result = confirm_removal(
+                db, current_settings, deletion_id, _remove_archive_files_atomic, _refresh_rescue_chapters,
+                expected_count=int(expected) if expected is not None else None,
+                expected_revision=request.args.get('impact_revision'),
+            )
+            return jsonify({"ok": True, "message": "已确认移除", **result})
+        except RemovalChanged as exc:
+            return _api_error(str(exc), 409)
         except LookupError as exc:
-            if trash is not None:
-                trash.rollback()
             return jsonify({"error": str(exc)}), 404
         except Exception as exc:
-            if trash is not None:
-                trash.rollback()
-            try:
-                db.conn.execute(
-                    """
-                    UPDATE pending_deletions
-                    SET status = 'pending', confirmed_at = NULL
-                    WHERE id = ? AND status = 'confirmed'
-                    """,
-                    (deletion_id,),
-                )
-                db._commit_if_needed()
-            except Exception:
-                logger.warning("确认删除失败后未能把记录改回 pending", exc_info=True)
             return jsonify({"error": str(exc)}), 500
         finally:
             db.close()

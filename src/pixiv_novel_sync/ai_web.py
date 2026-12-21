@@ -461,6 +461,7 @@ def register_ai_routes(app: Flask, settings: Settings | Callable[[], Settings]) 
 
     @app.post("/api/dashboard/ai/agents/<int:agent_id>/preflight")
     def preflight_ai_agent(agent_id: int):
+        request.max_content_length = _AI_PREFLIGHT_BODY_LIMIT
         try:
             payload = read_bounded_json_object(
                 request,
@@ -477,10 +478,10 @@ def register_ai_routes(app: Flask, settings: Settings | Callable[[], Settings]) 
                 )
             return ok(service.preflight_agent(agent_id, payload))
         except JSONBodyError as exc:
-            return (
-                jsonify({"ok": False, "error": str(exc), "code": exc.code}),
-                exc.status_code,
-            )
+            error = {"ok": False, "error": str(exc), "code": exc.code}
+            if exc.status_code == 413:
+                error["detail"] = {"max_bytes": _AI_PREFLIGHT_BODY_LIMIT}
+            return jsonify(error), exc.status_code
         except InvocationValidationError as exc:
             return (
                 jsonify({"ok": False, "error": str(exc), "code": exc.code}),

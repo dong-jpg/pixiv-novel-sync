@@ -151,23 +151,24 @@ class TasksMixin:
         只统计写了 duration_seconds 的行：running 的记录还没有耗时，把 NULL 当 0 会
         让「上一轮耗时」在任务正在跑时莫名归零。
 
-        SQL 里 MAX(started_at) 与裸列 status/duration_seconds 同时出现是 SQLite 的
-        既定行为（裸列取自 MAX 命中的那一行），所以「最近一轮」不需要第二次查询。
+        仅统计实际执行完毕的定时轮次，时间相同按日志 ID 取最后一条。
         """
         rows = self.conn.execute(
             """
-            SELECT task_type,
-                   COUNT(*) AS runs,
-                   SUM(duration_seconds) AS total_seconds,
-                   AVG(duration_seconds) AS avg_seconds,
-                   MAX(started_at) AS last_started_at,
-                   duration_seconds AS last_duration_seconds,
-                   status AS last_status,
-                   finished_at AS last_finished_at
-            FROM task_logs
-            WHERE started_at >= datetime('now', ? || ' days')
-              AND duration_seconds IS NOT NULL
-            GROUP BY task_type
+            WITH completed AS (
+                SELECT task_type, started_at, duration_seconds, status, finished_at,
+                       COUNT(*) OVER grouped AS runs,
+                       SUM(duration_seconds) OVER grouped AS total_seconds,
+                       AVG(duration_seconds) OVER grouped AS avg_seconds,
+                       ROW_NUMBER() OVER (PARTITION BY task_type ORDER BY started_at DESC,id DESC) AS position
+                FROM task_logs
+                WHERE started_at >= datetime('now', ? || ' days') AND is_auto_sync=1
+                  AND status IN ('succeeded','partial') AND duration_seconds IS NOT NULL
+                WINDOW grouped AS (PARTITION BY task_type)
+            )
+            SELECT task_type,runs,total_seconds,avg_seconds,started_at AS last_started_at,
+                   duration_seconds AS last_duration_seconds,status AS last_status,finished_at AS last_finished_at
+            FROM completed WHERE position=1
             """,
             (f"-{days}",),
         ).fetchall()

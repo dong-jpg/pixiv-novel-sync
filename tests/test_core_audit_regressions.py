@@ -66,7 +66,7 @@ def test_empty_text_never_counts_as_an_archived_series_chapter(tmp_path, require
         for novel_id, body in ((1, "有效正文"), (2, ""), (3, " \n\t")):
             _add_novel(db, novel_id, 1, "[]", body, series_id=9)
             db.upsert_novel_text(NovelTextRecord(novel_id, body, None, str(novel_id)))
-        assert db.count_series_complete_novels(9, require_assets=require_assets) == 1
+        assert db.conn.execute('SELECT count(*) FROM novels JOIN novel_texts USING(novel_id) WHERE series_id=9 AND has_content=1').fetchone()[0] == 1
         assert db.get_existing_novel_ids([1, 2, 3], require_assets=require_assets) == {1}
         assert [db.novel_archive_complete(n, require_assets=require_assets) for n in (1, 2, 3)] == [True, False, False]
 

@@ -54,6 +54,7 @@ class DatabaseConnection:
             isolation_level=None,
         )
         conn.row_factory = sqlite3.Row
+        conn.create_function('CASEFOLD', 1, lambda value: str(value or '').casefold(), deterministic=True)
         # 每个连接独立开启 WAL + 设置超时
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")

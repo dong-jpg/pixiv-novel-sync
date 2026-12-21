@@ -720,10 +720,14 @@ def test_group_order_keyboard_touch_and_dirty_switch_conflict_keep_draft(ui):
     ui.expect(page.locator("#pool-name")).to_have_value("Fixture Local Draft")
     assert order() == [42, 41] and ui.writes() == []
     ui.pool_conflicts = 1
+    ui.pools[7]['members'][1]['enabled'] = False
     ui.allow("PUT", "/api/dashboard/ai/model-pools/7")
     ui.allow("PUT", "/api/dashboard/ai/model-pools/7/members")
     page.get_by_role("button", name="\u4fdd\u5b58\u8def\u7531\u7ec4", exact=True).click()
     ui.expect(page.get_by_text(re.compile("\u7248\u672c\u51b2\u7a81\uff0c\u8349\u7a3f\u672a\u8986\u76d6"))).to_be_visible()
+    server_order = page.get_by_role('list', name='服务端成员顺序').get_by_role('listitem')
+    ui.expect(server_order).to_have_text(['1. Fixture North / same/model', '2. Fixture South / same/model（已停用）'])
+    ui.assert_viewport()
     ui.expect(page.locator("#pool-name")).to_have_value("Fixture Local Draft")
     assert order() == [42, 41]
     assert ui.calls("PUT", "/api/dashboard/ai/model-pools/7/members") == []

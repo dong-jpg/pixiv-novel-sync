@@ -407,6 +407,64 @@ def test_stream_non_object_event_is_typed_provider_failure(
     assert error.scope == "provider"
 
 
+@pytest.mark.parametrize('protocol,stream,payload', [
+    ('openai_compatible', True, {'choices': {'index': 0}}),
+    ('openai_compatible', False, {'choices': 1}),
+    ('xai', True, {'choices': [None]}),
+    ('anthropic', False, {'content': 1}),
+])
+def test_malformed_generation_collection_does_not_leak_untyped_errors_or_resend(monkeypatch, protocol, stream, payload):
+    provider = create_provider(make_config(protocol, stream_enabled=stream, max_retries=2))
+    response = FakeResponse(payload=payload, lines=['data: ' + json.dumps(payload)])
+    calls = attach_responses(monkeypatch, provider, [response])
+    error = collect_error(provider)
+    assert (error.category, error.scope) == ('invalid_response', 'provider')
+    assert response.closed and len(calls) == 1
+
+
+@pytest.mark.parametrize('protocol', ['openai_compatible', 'anthropic', 'xai'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_explicit_error_in_successful_http_response_does_not_trigger_empty_stream_fallback(monkeypatch, protocol, stream):
+    provider = create_provider(make_config(protocol, stream_enabled=stream, max_retries=2))
+    payload = {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': 'synthetic'}}
+    response = FakeResponse(payload=payload, lines=['data: ' + json.dumps(payload), 'data: [DONE]'])
+    calls = attach_responses(monkeypatch, provider, [response])
+    error = collect_error(provider)
+    assert (error.category, error.scope) == ('rate_limited', 'provider')
+    assert response.closed and len(calls) == 1
+
+
+@pytest.mark.parametrize('protocol', ['openai_compatible', 'anthropic'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_response_closed_and_usage_recorded_before_retry_or_fallback(monkeypatch, protocol, stream):
+    provider = create_provider(make_config(protocol, stream_enabled=stream, max_retries=1))
+    responses = [FakeResponse(503, headers={'Retry-After': '8'})]
+    if stream:
+        responses.append(usage_response(protocol, text=''))
+    responses.append(usage_response(protocol, stream=False))
+    calls = attach_responses(monkeypatch, provider, responses)
+    latest = {}
+
+    def record_sleep(delay, cancelled, deadline):
+        assert delay == 8 and cancelled is None and deadline is None
+        assert responses[0].closed and latest[1]['missing_reason'] == 'interrupted'
+
+    def guard():
+        if calls:
+            assert responses[len(calls) - 1].closed
+            assert latest[len(calls)]['missing_reason'] != 'pending'
+        return len(calls) + 1
+
+    monkeypatch.setattr('pixiv_novel_sync.ai.providers._sleep_before_retry', record_sleep)
+    chunks = list(provider.stream_generate(
+        MESSAGES, 'm', 0.0, 0.9, 50, request_guard=guard,
+        on_usage=lambda ordinal, usage: latest.__setitem__(ordinal, usage),
+    ))
+    assert len(calls) == len(latest) == len(responses)
+    assert all(response.closed for response in responses)
+    assert [chunk.type for chunk in chunks][-2:] == ['delta', 'done']
+
+
 @pytest.mark.parametrize("provider_type", ["openai_compatible", "anthropic"])
 def test_empty_normal_non_stream_response_is_model_failure(
     provider_type: str,
@@ -614,7 +672,7 @@ def test_request_guard_counts_retries_and_stream_fallback(
             ),
         ],
     )
-    monkeypatch.setattr("pixiv_novel_sync.ai.providers.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("pixiv_novel_sync.ai.providers._sleep_before_retry", lambda *_: None)
     guard_calls = 0
 
     def guard() -> None:

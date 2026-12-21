@@ -208,14 +208,19 @@
           <button type="button" @click="retryModelPool" :disabled="poolWriting" class="library-btn disabled:opacity-50">重试读取</button>
         </div>
       </div>
-      <button v-if="poolLoading || poolLoadError || poolConflict" type="button" @click="resetPoolForm(true)" :disabled="poolWriting" class="library-btn disabled:opacity-50">取消选择并新建</button>
+      <button v-if="poolLoading || poolLoadError || poolConflict || poolCreateUnconfirmed" type="button" @click="resetPoolForm(true)" :disabled="poolWriting" class="library-btn disabled:opacity-50">取消选择并新建</button>
       <div v-if="Object.values(poolCatalogErrors).some(Boolean)" role="alert" class="text-sm text-red-600 space-y-2">
         <p v-for="(message, providerId) in poolCatalogErrors" :key="providerId">{{ message ? providerName(Number(providerId)) + '：' + message : '' }}</p>
         <button @click="loadPoolProviderModels" class="library-btn">重试读取可选模型目录</button>
       </div>
       <div v-if="poolConflict" role="alert" class="rounded border border-amber-200 bg-amber-50 p-3 space-y-2 text-sm">
-        <p>版本冲突，草稿未覆盖。服务端版本 {{ poolConflict.version }}：{{ poolConflict.name }}</p>
-        <p>服务端成员顺序：{{ poolConflict.members.map(member => member.model_key || member.provider_model_id).join(' → ') }}</p>
+        <p>请核对服务端状态，草稿已保留。服务端版本 {{ poolConflict.version }}：{{ poolConflict.name }}</p>
+        <p>服务端成员顺序：{{ poolConflict.members.length ? '' : '暂无成员' }}</p>
+        <ol v-if="poolConflict.members.length" aria-label="服务端成员顺序" class="max-h-48 overflow-y-auto space-y-1">
+          <li v-for="(member, index) in poolConflict.members" :key="member.provider_model_id" class="break-words">
+            {{ index + 1 }}. {{ providerName(member.provider_id) }} / {{ member.model_key || member.provider_model_id }}{{ member.enabled === false ? '（已停用）' : '' }}
+          </li>
+        </ol>
         <button @click="reloadPoolConflict" :disabled="poolWriting" class="library-btn">加载服务端版本（丢弃草稿）</button>
         <button @click="reviewPoolChanges" :disabled="poolWriting" class="library-btn">审阅后保留我的修改</button>
       </div>
@@ -254,7 +259,7 @@
           <label class="flex items-center gap-1"><input type="checkbox" v-model="member.enabled">启用</label>
           <button :id="'pool-member-' + member.provider_model_id + '-up'" @click="movePoolMember(index, -1)" @keydown.up.prevent="movePoolMember(index, -1)" @keydown.down.prevent="movePoolMember(index, 1)" :disabled="index === 0" title="上移" class="w-7 h-7 rounded bg-gray-100 disabled:opacity-30">↑</button>
           <button :id="'pool-member-' + member.provider_model_id + '-down'" @click="movePoolMember(index, 1)" @keydown.up.prevent="movePoolMember(index, -1)" @keydown.down.prevent="movePoolMember(index, 1)" :disabled="index === poolForm.members.length - 1" title="下移" class="w-7 h-7 rounded bg-gray-100 disabled:opacity-30">↓</button>
-          <button @click="removePoolMember(index)" title="移除" class="w-7 h-7 rounded bg-red-50 text-red-600">×</button>
+          <button @click="removePoolMember(index)" title="移除" :aria-label="'移除成员 ' + member.model_key" class="w-11 h-11 rounded bg-red-50 text-red-600">×</button>
           </div>
         </div>
         <div v-if="!poolForm.members.length" class="text-xs text-gray-500 py-3 text-center">尚未添加模型</div>
@@ -340,7 +345,7 @@
 
 {% block extra_scripts %}
 {% include 'dashboard_ai_controls.html' %}
-<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_provider_onboarding.js"></script>
+<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_provider_onboarding.js?v=52074401d33e"></script>
 <script nonce="{[ csp_nonce() ]}">
   initVueApp({
     setup() {
@@ -359,11 +364,16 @@
       const providerTestStatus = reactive({});
       const aiHealth = ref(null);
       const aiHealthLoading = ref(false);
+      const aiHealthError = ref('');
       async function loadAiHealth() {
-        if (disposed) return;
+        if (disposed || aiHealthLoading.value) return;
         aiHealthLoading.value = true;
-        try { const data = await window.aiApi.request('/api/dashboard/ai/health'); if (!disposed) aiHealth.value = data; }
-        catch (e) { if (!disposed) aiHealth.value = null; }
+        aiHealthError.value = '';
+        try {
+          const data = await window.aiApi.request('/api/dashboard/ai/health');
+          if (!data?.totals) throw new Error();
+          if (!disposed) aiHealth.value = data;
+        } catch { if (!disposed) aiHealthError.value = '读取配置健康失败，请重新检查。'; }
         finally { if (!disposed) aiHealthLoading.value = false; }
       }
       const providerModels = reactive({});
@@ -390,6 +400,7 @@
       const poolLoadError = ref('');
       const poolError = ref('');
       const poolConflict = ref(null);
+      const poolCreateUnconfirmed = ref(false);
       const poolConflictReadPending = ref(false);
       const poolVersionUnknown = ref(false);
       let poolEditRequestId = 0;
@@ -397,7 +408,7 @@
       let editorFocusId = 0;
       const poolForm = reactive({ id: 0, name: '', description: '', pool_kind: 'custom', fallback_pool_id: null, enabled: false, original_enabled: false, version: 1, members: [], referenced_by_agents: [], referenced_by_pools: [] });
       // 请求目标与旧快照分开：读取失败不能把上一个池重新变成可写表单。
-      const poolEditorReady = computed(() => !disposed && !poolWriting.value && !poolLoading.value && !poolLoadError.value && !poolConflict.value && !poolVersionUnknown.value
+      const poolEditorReady = computed(() => !disposed && !poolWriting.value && !poolLoading.value && !poolLoadError.value && !poolConflict.value && !poolVersionUnknown.value && !poolCreateUnconfirmed.value
         && (!selectedPoolId.value || selectedPoolId.value === Number(poolForm.id)));
       const poolAttempts = ref([]);
       const poolAttemptsError = ref('');
@@ -457,7 +468,7 @@
         if (disposed) return;
         modelSyncOperations[providerId] = { ...(modelSyncOperations[providerId] || {}), ...patch };
       };
-      const loadProviderModels = async (providerId, owner = () => true) => {
+      const loadProviderModels = async (providerId, owner = () => true, initialCatalog = null) => {
         if (disposed || !owner()) return false;
         const search = String(modelSearch[providerId] || '').trim();
         const query = search ? `?search=${encodeURIComponent(search)}` : '';
@@ -471,7 +482,7 @@
         modelCatalogLoading[providerId] = true;
         modelCatalogErrors[providerId] = '';
         try {
-          const data = await aiApi(`/api/dashboard/ai/providers/${providerId}/models${query}`);
+          const data = await (!query && initialCatalog ? initialCatalog : aiApi(`/api/dashboard/ai/providers/${providerId}/models${query}`));
           if (!current()) return false;
           if (!data || !Array.isArray(data.items)) throw new Error('模型目录响应不完整');
           providerModels[providerId] = data || { items: [], total: 0, discovered_available: 0, routable: 0 };
@@ -486,8 +497,8 @@
           if (!disposed && requestId === catalogRequests.get(providerId)) modelCatalogLoading[providerId] = false;
         }
       };
-      const readCatalog = async (providerId) => {
-        const data = await aiApi(`/api/dashboard/ai/providers/${providerId}/models`);
+      const readCatalog = async (providerId, initialCatalog = null) => {
+        const data = await (initialCatalog || aiApi(`/api/dashboard/ai/providers/${providerId}/models`));
         if (!data || !Array.isArray(data.items) || !Number.isInteger(data.total) ||
             data.items.length !== data.total || typeof data.catalog_revision !== 'string' ||
             !/^[0-9a-f]{64}$/.test(data.catalog_revision)) throw new Error('需要完整已保存目录才能应用选择 (complete catalogue required)');
@@ -624,7 +635,11 @@
           while (current()) {
             const response = await fetch(`/api/dashboard/ai/model-sync-operations/${operationId}/events`, {signal: entry.controller.signal});
             if (!current()) return;
-            if (!response.ok || !response.body) throw new Error('无法读取模型同步事件');
+            if (!response.ok) {
+              const error = await response.json().catch(() => ({}));
+              throw new Error(window.errorText(error, response));
+            }
+            if (!response.body) throw new Error('无法读取模型同步事件');
             const reader = response.body.getReader(), decoder = new TextDecoder();
             let buffer = '';
             const accept = block => {
@@ -690,7 +705,7 @@
         } catch (e) {
           if (!current()) return;
           updateModelSyncState(providerId, {error_message: e.message || '读取同步状态失败'});
-          showAiMessage('同步状态读取失败；未认定为同步成功或已取消，可刷新重连', 'warning', 'provider-' + providerId);
+          showAiMessage(`同步状态读取失败：${e.message}。未认定为同步成功或已取消，可刷新重连`, 'warning', 'provider-' + providerId);
           return {status: 'unknown', error_message: e.message};
         }
       };
@@ -731,7 +746,7 @@
             return clone(modelSyncOperations[providerId]);
           }
           updateModelSyncState(providerId, {error_message: e.message || '模型同步状态未确认'});
-          showAiMessage('同步状态未确认，旧目录仍可使用；请刷新重连', 'warning', 'provider-' + providerId);
+          showAiMessage(`同步状态未确认：${e.message}。旧目录仍可使用，请刷新重连`, 'warning', 'provider-' + providerId);
           return {status: 'unknown', error_message: e.message};
         }
       };
@@ -796,14 +811,14 @@
         const provider = providers.value.find(item => item.id === providerId);
         return provider ? provider.name : `Provider #${providerId}`;
       };
-      const loadPoolProviderModels = async () => {
+      const loadPoolProviderModels = async (catalogs = null) => {
         const generation = providerEditorGeneration;
         const requestId = ++poolCatalogRequestId;
         const current = () => !disposed && generation === providerEditorGeneration && requestId === poolCatalogRequestId;
         const results = await Promise.all(providers.value.map(async provider => {
           poolCatalogErrors[provider.id] = '';
           try {
-            const data = await readCatalog(provider.id);
+            const data = await readCatalog(provider.id, catalogs?.get?.(provider.id));
             if (!current()) return false;
             poolProviderModels[provider.id] = data;
             return true;
@@ -816,38 +831,9 @@
         }));
         return results.every(Boolean);
       };
-      const poolProviderSummary = (rootPool) => {
-        if (!rootPool) return '';
-        const names = [];
-        const seenProviders = new Set();
-        const seenPools = new Set();
-        let pool = rootPool;
-        while (pool && !seenPools.has(pool.id || `draft-${seenPools.size}`) && seenPools.size < 8) {
-          seenPools.add(pool.id || `draft-${seenPools.size}`);
-          (pool.members || []).forEach(member => {
-            if (!seenProviders.has(member.provider_id)) {
-              seenProviders.add(member.provider_id);
-              names.push(providerName(member.provider_id));
-            }
-          });
-          pool = pool.fallback_pool_id ? modelPools.value.find(item => item.id === pool.fallback_pool_id) : null;
-        }
-        return names.join('、');
-      };
-      const poolCandidateCount = (rootPool) => {
-        if (!rootPool) return 0;
-        const candidates = new Set();
-        const seenPools = new Set();
-        let pool = rootPool;
-        while (pool && !seenPools.has(pool.id || `draft-${seenPools.size}`) && seenPools.size < 8) {
-          seenPools.add(pool.id || `draft-${seenPools.size}`);
-          (pool.members || []).forEach(member => {
-            if (member.enabled !== false) candidates.add(`${member.provider_id}\u0000${member.model_key}`);
-          });
-          pool = pool.fallback_pool_id ? modelPools.value.find(item => item.id === pool.fallback_pool_id) : null;
-        }
-        return candidates.size;
-      };
+      const poolProviderSummary = rootPool => window.AISettings.poolProviderSummary(
+        rootPool, modelPools.value, providerName);
+      const poolCandidateCount = rootPool => window.AISettings.poolCandidateCount(rootPool, modelPools.value);
       const availablePoolModels = computed(() => {
         const selected = new Set(poolForm.members.map(member => member.provider_model_id));
         const search = poolModelSearch.value.trim().toLowerCase();
@@ -891,6 +877,7 @@
         poolConflict.value = null;
         poolConflictReadPending.value = false;
         poolVersionUnknown.value = false;
+        poolCreateUnconfirmed.value = false;
         delete aiMessages['pool-form'];
         Object.assign(poolForm, { id: 0, name: '', description: '', pool_kind: 'custom', fallback_pool_id: null, enabled: false, original_enabled: false, version: 1, members: [], referenced_by_agents: [], referenced_by_pools: [] });
         poolAttempts.value = [];
@@ -1000,6 +987,7 @@
           poolConflict.value = null;
           poolConflictReadPending.value = false;
           poolVersionUnknown.value = false;
+          poolCreateUnconfirmed.value = false;
           markPoolSaved();
           poolLoading.value = false;
           if (locate) nextTick(() => {
@@ -1029,6 +1017,9 @@
         try {
           const latest = await aiApi(`/api/dashboard/ai/model-pools/${poolId}`);
           if (disposed || requestId !== poolEditRequestId) return;
+          if (latest?.id !== poolId || !Number.isSafeInteger(latest.version) || !Array.isArray(latest.members)) {
+            throw new Error('路由组状态响应不完整，请重试读取。');
+          }
           poolConflict.value = clone(latest);
           poolConflictReadPending.value = false;
           poolLoadError.value = '';
@@ -1100,6 +1091,7 @@
         poolError.value = '';
         let poolId = poolForm.id;
         const draft = clone(poolForm);
+        let step = poolId ? '保存基本信息' : '创建路由组';
         let writeConfirmed = false;
         try {
           if (!poolId) {
@@ -1109,10 +1101,12 @@
               body: JSON.stringify({ name: draft.name, description: draft.description, pool_kind: draft.pool_kind, fallback_pool_id: draft.fallback_pool_id, enabled: false })
             });
             if (disposed) return false;
+            if (!Number.isSafeInteger(created?.id) || created.id <= 0) throw new Error('未收到路由组编号');
             poolId = created.id;
             poolForm.id = poolId;
             selectedPoolId.value = poolId;
             poolVersionUnknown.value = true;
+            step = '读取新路由组';
             const createdPool = await aiApi(`/api/dashboard/ai/model-pools/${poolId}`);
             if (disposed) return false;
             poolForm.version = createdPool.version;
@@ -1128,10 +1122,12 @@
             if (disposed) return false;
             poolForm.version = updated.version;
           }
+          step = '保存成员顺序';
           const version = await replacePoolMembers(poolId, poolForm.version, draft.members);
           if (disposed) return false;
           poolForm.version = version;
           if (poolForm.enabled && !poolForm.original_enabled) {
+            step = '启用路由组';
             const enabled = await aiApi(`/api/dashboard/ai/model-pools/${poolId}`, {
               method: 'PUT',
               headers: { 'Content-Type': 'application/json' },
@@ -1151,14 +1147,20 @@
           return true;
         } catch (e) {
           if (disposed) return writeConfirmed;
-          if (e.status === 409 && poolId) {
+          if (!poolId && (!e.status || e.status >= 500 || e.status === 408)) {
+            poolCreateUnconfirmed.value = true;
+            await loadModelPools();
+            if (disposed) return false;
+            poolError.value = '创建路由组结果未确认，请核对现有列表，避免重复创建。';
+          } else if (poolId && !poolVersionUnknown.value && (e.status === 409 || step !== '保存基本信息' || !e.status || e.status >= 500 || e.status === 408)) {
             selectedPoolId.value = poolId;
             poolConflictReadPending.value = true;
             await loadModelPools();
             if (disposed) return false;
             await readPoolConflict(poolId);
             if (disposed) return false;
-            poolError.value = '路由组版本冲突；保留了你的草稿，请明确加载服务端版本或审阅后重新应用';
+            const message = e.status === 409 ? '版本冲突，草稿未覆盖' : `${step}未确认：${e.message || '服务器未返回结果'}`;
+            poolError.value = `${message}；保留了你的草稿，请明确加载服务端版本或审阅后重新应用`;
           } else {
             poolError.value = e.message || '路由组保存失败';
             if (poolVersionUnknown.value) poolLoadError.value = '路由组已创建，版本读取失败；请重试读取，不要重复创建';
@@ -1210,9 +1212,10 @@
           if (!Array.isArray(data)) throw new Error('Provider 列表响应不完整');
           providers.value = data;
           providersLoaded.value = true;
+          const catalogs = new Map(data.map(provider => [provider.id, aiApi(`/api/dashboard/ai/providers/${provider.id}/models`)]));
           const refreshed = await Promise.all([
-            ...providers.value.map(provider => loadProviderModels(provider.id)),
-            loadPoolProviderModels()
+            ...providers.value.map(provider => loadProviderModels(provider.id, current, catalogs.get(provider.id))),
+            loadPoolProviderModels(catalogs)
           ]);
           if (!current()) return false;
           recoverModelSyncOperations();
@@ -1494,14 +1497,8 @@
         (providersLoaded.value && workspace.providerId !== null && !providers.value.some(provider => provider.id === workspace.providerId)));
       const visibleProviders = computed(() => providerNotFound.value ? [] : providers.value.filter(provider => workspace.providerId === null || provider.id === workspace.providerId));
       const groupContainsProvider = (root) => {
-        const seen = new Set();
-        let group = root;
-        while (group && !seen.has(group.id) && seen.size < 8) {
-          seen.add(group.id);
-          if ((group.members || []).some(member => member.provider_id === workspace.providerId)) return true;
-          group = modelPools.value.find(item => item.id === group.fallback_pool_id);
-        }
-        return false;
+        return window.AISettings.poolRoute(root, modelPools.value)
+          .some(group => (group.members || []).some(member => member.provider_id === workspace.providerId));
       };
       const visibleModelPools = computed(() => providerNotFound.value ? [] : modelPools.value.filter(group => workspace.providerId === null || groupContainsProvider(group)));
       const workspaceHref = patch => '/dashboard/settings/models' + settings.workspaceSearch(window.location.search, patch);
@@ -1581,7 +1578,7 @@
         syncProviderModels, cancelModelSync, confirmEmptyCatalog, recoverModelSyncOperations,
         modelPools, poolProviderFilter, poolModelSearch, poolSaving, poolWriting, poolLoading, poolError, poolForm,
         selectedPoolId, poolLoadError, poolEditorReady, retryModelPool,
-        poolConflict, reviewPoolChanges, reloadPoolConflict, poolPickerOptions, choosePoolModel, memberAvailability,
+        poolConflict, poolCreateUnconfirmed, reviewPoolChanges, reloadPoolConflict, poolPickerOptions, choosePoolModel, memberAvailability,
         poolAttempts, poolAttemptsError, poolAttemptsLoading,
         attemptStatusLabel, attemptStatusClass, attemptLatency, formatAttemptTime, loadPoolAttempts,
         availablePoolModels, providerName, poolProviderSummary, poolCandidateCount,
@@ -1589,7 +1586,7 @@
         movePoolMember, saveModelPool, deleteModelPool,
         aiMessages, providerForm,
         loadProviders, resetProviderForm, editProvider, saveProvider, deleteProvider, testProvider,
-        aiHealth, aiHealthLoading, loadAiHealth, providerHealth,
+        aiHealth, aiHealthLoading, aiHealthError, loadAiHealth, providerHealth,
         advancedOpen, baseUrlHint, lintBaseUrl, copyFromProvider,
         probedModels, probeStatus, probeRetryWithV1, probeModels, applyV1Suggestion,
         toggleModelEnabled,

@@ -220,4 +220,5 @@ def test_web_token_ui_uses_waitress(monkeypatch, tmp_path) -> None:
 
     assert captured["kwargs"]["host"] == "127.0.0.1"
     assert captured["kwargs"]["port"] == 5999
+    assert captured["kwargs"]["max_request_body_size"] == 17 * 1024**2
     assert captured["app"] is not None

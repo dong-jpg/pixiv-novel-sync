@@ -1538,14 +1538,6 @@ class AIAdminMixin:
             binding_version=int(row.get("binding_version") or 1),
         )
 
-    def list_jobs(self, task_type: str | None = None, status: str | None = None,
-                  page: int = 1, page_size: int = 20) -> dict[str, Any]:
-        db = self._db()
-        try:
-            return db.list_ai_jobs(task_type=task_type, status=status, page=page, page_size=page_size)
-        finally:
-            db.close()
-
     def get_job(self, job_id: str) -> dict[str, Any]:
         db = self._db()
         try:

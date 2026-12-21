@@ -242,6 +242,76 @@ def test_manual_sync_cancel_requests_cancel(tmp_path, monkeypatch) -> None:
     assert manager.get_job(job.job_id).status == JobStatus.CANCEL_REQUESTED
 
 
+@pytest.mark.parametrize("body", [
+    b"{", b"null", b"[]", b"false", b'{"limit":null}', b'{"limit":false}',
+    b'{"limit":-1}', b'{"limit":"-1"}', b'{"limit":1.5}', b'{"limit":"bad"}',
+    b'{"limit":[]}', b'{"limit":{}}',
+])
+def test_invalid_series_limit_never_submits(tmp_path, monkeypatch, body):
+    app = _app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app.extensions["work_analysis_coordinator"], "request_sync",
+                        lambda *args, **kwargs: pytest.fail("invalid series request submitted"))
+    response = app.test_client().post("/api/dashboard/sync/subscribed-series", data=body,
+                                      content_type="application/json")
+    assert response.status_code == 400
+    assert response.get_json()["ok"] is False
+    assert app.config["job_manager"].latest_job() is None
+
+
+@pytest.mark.parametrize("body,expected", [
+    (b"", 0), (b"{}", 0), (b'{"limit":0}', 0), (b'{"limit":25}', 25), (b'{"limit":"25"}', 25),
+])
+def test_series_limit_preserves_valid_requests(tmp_path, monkeypatch, body, expected):
+    app = _app(tmp_path, monkeypatch)
+    received = []
+
+    def submit(spec, settings, task_type, task_name, *, progress=None):
+        received.append((spec.task_types, spec.params["limit"], task_type, progress))
+        return app.config["job_manager"].submit(spec)
+
+    monkeypatch.setattr(app.extensions["work_analysis_coordinator"], "request_sync", submit)
+    response = app.test_client().post("/api/dashboard/sync/subscribed-series", data=body,
+                                      content_type="application/json")
+    assert response.status_code == 200
+    assert received == [(["subscribed_series"], expected, "subscribed_series", {"series_limit": expected})]
+
+
+@pytest.mark.parametrize("body", [
+    b"{", b"null", b"[]", b'{"job_id":null}', b'{"job_id":false}', b'{"job_id":" "}',
+    b'{"job_id":[]}', b'{"jobId":"wrong-key"}',
+])
+def test_invalid_cancel_does_not_target_current_job(tmp_path, monkeypatch, body):
+    app = _app(tmp_path, monkeypatch)
+    manager = app.config["job_manager"]
+    job = manager.submit(_web_job_spec(["bookmark"]))
+    manager.mark_running(job.job_id)
+    response = app.test_client().post("/api/dashboard/sync/cancel", data=body, content_type="application/json")
+    assert response.status_code == 400
+    assert job.status == JobStatus.RUNNING
+
+
+@pytest.mark.parametrize("source", ["none", "empty", "json"])
+def test_manual_cancel_preserves_supported_requests(tmp_path, monkeypatch, source):
+    app = _app(tmp_path, monkeypatch)
+    manager = app.config["job_manager"]
+    job = manager.submit(_web_job_spec(["bookmark"]))
+    manager.mark_running(job.job_id)
+    options = {} if source == "none" else {"json": {} if source == "empty" else {"job_id": job.job_id}}
+    assert app.test_client().post("/api/dashboard/sync/cancel", **options).status_code == 200
+    assert job.status == JobStatus.CANCEL_REQUESTED
+
+
+def test_manual_sync_does_not_expose_internal_tasks(tmp_path, monkeypatch):
+    app = _app(tmp_path, monkeypatch)
+    client = app.test_client()
+    monkeypatch.setattr(app.extensions["work_analysis_coordinator"], "request_sync",
+                        lambda *args, **kwargs: pytest.fail("internal task submitted"))
+    for task_type in ("manual", "keyword_clean", "work_analysis", "preference_summarize", "bookmarks", "following_list"):
+        response = client.post(f"/api/dashboard/sync/{task_type}")
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "不支持的任务类型"
+
+
 def test_auto_scheduler_has_no_legacy_sync_business_methods():
     assert not any(name.startswith("_sync_") for name in dir(AutoSyncScheduler))
 

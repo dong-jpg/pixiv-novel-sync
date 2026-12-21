@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..invocation import normalize_text_invocation
-from ..model_router import RouteResult
+from ..invocation_candidates import collect_candidate_profiles
 from ..models import AIAgentConfig
 from ..prompts import build_keyword_clean_messages
+from ..route_snapshot import canonical_hash
+
+logger = logging.getLogger(__name__)
 
 # 关键词清洗是偏好分析里的可选增强步骤：限时 10 分钟，超时后降级保留机械分词，
 # 避免异常上游把同步任务槽位占满默认 30 分钟。
 _KEYWORD_CLEAN_DEADLINE_SECONDS = 600
+_KEYWORD_CLEAN_OPTIONS = {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1500}
 
 
 def _validate_keyword_output(text: str) -> dict[str, list[str]]:
@@ -48,17 +54,26 @@ class AIKeywordCleanMixin:
     完整写作模块在 ai-writing 分支。
     """
 
-    @staticmethod
-    def _route_result_message(result: RouteResult) -> str:
-        for attempt in reversed(result.attempts):
-            message = attempt.get("error_message")
-            if message:
-                return str(message)
-        if result.finish_state == "partial":
-            return "生成结果不完整，已保留部分正文"
-        if result.finish_state == "cancelled":
-            return "生成任务已取消"
-        return "所有候选模型均不可用"
+    def _keyword_agent(self, db, agent_id: int | None = None) -> AIAgentConfig | None:
+        enabled = [row for row in db.list_ai_agents() if row.get("enabled")]
+        if agent_id is not None:
+            selected = next((row for row in enabled if int(row["id"]) == int(agent_id)), None)
+        else:
+            selected = next((row for kind in ("keyword_clean", "general") for row in enabled
+                             if row.get("task_type") == kind), enabled[0] if enabled else None)
+        return self._load_agent_config(db, int(selected["id"])) if selected else None
+
+    def keyword_clean_signature(self) -> str | None:
+        with self._db() as db, db.read_transaction():
+            agent = self._keyword_agent(db)
+            if agent is None:
+                return None
+            return canonical_hash({
+                "agent": asdict(agent),
+                "candidates": [asdict(profile) for profile in collect_candidate_profiles(db, agent)],
+                "prompt": build_keyword_clean_messages(raw_keywords=["word"], tags=["tag"]),
+                "settings": _KEYWORD_CLEAN_OPTIONS,
+            })
 
     def clean_keywords(
         self,
@@ -84,34 +99,24 @@ class AIKeywordCleanMixin:
 
         db = self._db()
         try:
-            # 选 Agent：优先 keyword_clean，其次 general，最后任意已启用 Agent。
-            agent_row = None
-            agents = db.list_ai_agents()
-            enabled = [a for a in agents if a.get("enabled")]
-            if agent_id is not None:
-                agent_row = next((a for a in enabled if int(a["id"]) == int(agent_id)), None)
-                if agent_row is None:
-                    return None
-            else:
-                for pref in ("keyword_clean", "general"):
-                    agent_row = next((a for a in enabled if a.get("task_type") == pref), None)
-                    if agent_row:
-                        break
-            if agent_row is None and enabled:
-                agent_row = enabled[0]
-            if agent_row is None:
-                return None  # 无可用 agent，降级
-
-            agent = self._load_agent_config(db, int(agent_row["id"]))
-        except Exception:
-            return None  # 任何异常都降级，不影响偏好分析主流程
+            agent = self._keyword_agent(db, agent_id)
+            if agent is None:
+                return None
+        except InterruptedError:
+            raise
+        except Exception as error:
+            logger.warning("关键词清洗配置不可用（%s）", type(error).__name__)
+            return None
         finally:
             db.close()
         try:
             return self._invoke_keyword_clean(
                 agent, raw_keywords[:80], (tags or [])[:40], is_cancelled=is_cancelled,
             )
-        except Exception:
+        except InterruptedError:
+            raise
+        except Exception as error:
+            logger.warning("关键词清洗失败（%s）", type(error).__name__)
             return None
 
     def _invoke_keyword_clean(
@@ -121,7 +126,7 @@ class AIKeywordCleanMixin:
         raw_keywords, tags = raw_keywords[:80], tags[:40]
         invocation = normalize_text_invocation({
             "messages": build_keyword_clean_messages(raw_keywords=raw_keywords, tags=tags),
-            "temperature": 0.2, "top_p": 0.9, "max_tokens": 1500,
+            **_KEYWORD_CLEAN_OPTIONS,
         }, agent=agent)
         deadline_at = (
             datetime.now(timezone.utc) + timedelta(seconds=_KEYWORD_CLEAN_DEADLINE_SECONDS)

@@ -1,9 +1,15 @@
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from pixiv_novel_sync.models import NovelRecord, NovelTextRecord, UserRecord
 from pixiv_novel_sync.settings import PixivSettings, Settings, StorageSettings, SyncSettings
 from pixiv_novel_sync.storage_db import Database
 from pixiv_novel_sync.storage_files import FileStorage
+from pixiv_novel_sync.sync.utils import asset_filename
+from pixiv_novel_sync.sync_engine import BookmarkNovelSyncService
+from pixiv_novel_sync.web import epub
 from pixiv_novel_sync.webapp import _remove_archive_files
 
 
@@ -64,9 +70,96 @@ def test_existing_novel_ids_require_text_and_requested_assets(tmp_path: Path):
     assert db.get_existing_novel_ids([100]) == {100}
     assert db.get_existing_novel_ids([100], require_assets=True) == set()
 
-    db.record_asset(100, "cover", "https://i.pximg.net/c/cover.jpg", str(tmp_path / "cover.jpg"), "hash")
+    cover_url = "https://i.pximg.net/c/cover.jpg"
+    db.record_asset(100, "inline_image", cover_url, str(tmp_path / "inline.jpg"), "hash")
+    assert not db.novel_archive_complete(100, require_assets=True)
+    assert db.get_existing_novel_ids([100], require_assets=True) == set()
+
+    db.record_asset(100, "cover", cover_url, str(tmp_path / "cover.jpg"), "hash")
+    assert db.novel_archive_complete(100, require_assets=True)
     assert db.get_existing_novel_ids([100], require_assets=True) == {100}
     db.close()
+
+
+@pytest.fixture
+def cover_service(tmp_path: Path, monkeypatch):
+    settings = make_settings(tmp_path)
+    db = Database(settings.storage.db_path)
+    db.init_schema()
+    storage = FileStorage(settings)
+
+    def download(url, target, **kwargs):
+        return storage.write_bytes(target, url.encode())
+
+    monkeypatch.setattr(storage, "download_asset", download)
+    try:
+        yield BookmarkNovelSyncService(SimpleNamespace(), db, storage, settings)
+    finally:
+        db.close()
+
+
+def test_same_filename_cover_urls_keep_separate_files(cover_service):
+    old_url = "https://i.pximg.net/c/cover.jpg?v=1"
+    new_url = "https://i.pximg.net/c/cover.jpg?v=2"
+    for url in (old_url, new_url):
+        insert_novel(cover_service.db, cover_url=url)
+        assert cover_service._download_and_record_assets(
+            None, "public", 1, "作者A", 100, "测试小说", [("cover", url)]
+        ) == 1
+    paths = cover_service.db.get_recorded_asset_paths(100)
+    for url in (old_url, new_url):
+        path = Path(paths["cover", url])
+        assert path.name == asset_filename(url)
+        assert path.read_bytes() == url.encode()
+
+
+@pytest.fixture
+def cover_versions(cover_service):
+    db, storage = cover_service.db, cover_service.storage
+    old_url = "https://i.pximg.net/old/cover.jpg"
+    new_url = "https://i.pximg.net/new/cover.jpg"
+    insert_novel(db, cover_url=new_url)
+    db.upsert_novel_text(NovelTextRecord(novel_id=100, text_raw="正文", text_markdown=None, text_hash="text"))
+    novel_dir = storage.novel_dir("public", 1, "作者A", 100, "测试小说")
+    legacy = storage.asset_path(novel_dir, "cover", "cover.jpg")
+    db.record_asset(100, "cover", old_url, str(legacy), storage.write_bytes(legacy, b"old"))
+    cover_service._download_and_record_assets(
+        novel_dir, "public", 1, "作者A", 100, "测试小说", [("cover", new_url)]
+    )
+    current = Path(db.get_recorded_asset_paths(100)["cover", new_url])
+    return legacy, current, new_url
+
+
+def test_missing_hashed_cover_is_repaired_without_using_legacy_cover(cover_service, cover_versions):
+    legacy, current, new_url = cover_versions
+    current.unlink()
+    assert not cover_service._archive_complete_on_disk(100, require_assets=True)
+    repair = cover_service._repair_archived_assets(100, "public", "user_backup", "1")
+    assert repair is not None
+    result, attempted = repair
+    assert attempted == {("cover", new_url)}
+    assert result["assets_repaired"] == 1
+    assert current.read_bytes() == new_url.encode()
+    assert legacy.read_bytes() == b"old"
+    assert cover_service._archive_complete_on_disk(100, require_assets=True)
+
+
+def test_epub_does_not_fall_back_to_legacy_cover(cover_service, cover_versions):
+    db, storage = cover_service.db, cover_service.storage
+    _, current, _ = cover_versions
+    assert epub._cover_path(db, storage, db.get_novel_detail(100)) == current
+    current.unlink()
+    assert epub._cover_path(db, storage, db.get_novel_detail(100)) == current
+
+
+def test_epub_ignores_previous_cover_when_current_download_has_no_record(cover_service, cover_versions):
+    db, storage = cover_service.db, cover_service.storage
+    legacy, current, new_url = cover_versions
+    current.unlink()
+    db.conn.execute("DELETE FROM assets WHERE novel_id=100 AND remote_url=?", (new_url,))
+    assert epub._cover_path(db, storage, db.get_novel_detail(100)) is None
+    db.conn.execute("DELETE FROM assets WHERE novel_id=100")
+    assert epub._cover_path(db, storage, db.get_novel_detail(100)) == legacy
 
 
 def test_remove_archive_files_deletes_only_storage_paths(tmp_path: Path):

@@ -201,6 +201,39 @@ test('actual Agent preflight submits only the displayed saved messages and expli
   m.state.setPreflightOverride('temperature', false); assert.deepEqual(plain(m.state.preflightOverrides()), {});
   m.unmount(); assert.equal(m.state.preflightText.value, '');
 });
+test('log list ignores a delayed response for an earlier filter', async () => {
+  const mounted = mount('dashboard_logs.html'), previous = deferred(), current = deferred();
+  mounted.replyWith(url => url.includes('task_type=user_backup') ? current.promise : previous.promise);
+  assert.ok(mounted.state.taskTypeOptions.value.some(option => option.value === 'user_backup'));
+  mounted.state.applyFilter();
+  mounted.state.filters.task_type = 'user_backup';
+  mounted.state.applyFilter();
+  current.resolve(response({items: [{id: 2}], total: 1}));
+  await flush();
+  assert.equal(mounted.state.loading.value, false);
+  previous.resolve(response({items: [{id: 1}], total: 8}));
+  await flush();
+  assert.deepEqual(plain(mounted.state.items.value), [{id: 2}]);
+  assert.equal(mounted.state.totalItems.value, 1);
+  mounted.unmount();
+});
+test('log summaries distinguish cancellation, deferred checks, cache reuse and zero recommendations', () => {
+  const mounted = mount('dashboard_logs.html');
+  const format = mounted.state.formatResult;
+  assert.equal(format({status: 'cancelled', stats: {}}), '已取消');
+  assert.match(format({status: 'succeeded', stats: {keyword_clean_status: 'cached'}}), /关键词清洗已复用/);
+  assert.match(format({status: 'partial', stats: {feed_anchor_resets: 1, feed_backlog: true}}), /重新定位 1 次.*待续扫/);
+  assert.match(format({status: 'succeeded', stats: {deleted_deferred: 2}}), /2 个已删除系列待复查/);
+  const result = format({status: 'succeeded', task_type: 'recommendation_run', stats: {expired_items: 3, saved: 0}});
+  assert.match(result, /过期 3 条.*已推荐 0 条/);
+  assert.match(format({status: 'partial', task_type: 'recommendation_run', stats: {
+    network_requests: 8, series_cache_hits: 2, budget_exhausted: true,
+  }}), /请求 8 次.*复用系列统计 2 次.*本轮预算已用完/);
+  assert.match(format({status: 'succeeded', stats: {
+    series_inventory_verified: 1, series_inventory_reused: 3, series_page_requests: 5,
+  }}), /完整核验 1 个目录.*复用 3 个目录.*系列请求 5 次/);
+  mounted.unmount();
+});
 test('backup result keeps author coverage separate from successful rotation', () => {
   const mounted = mount('dashboard_logs.html');
   const result = mounted.state.formatResult({status: 'succeeded', stats: {

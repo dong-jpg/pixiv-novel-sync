@@ -119,6 +119,7 @@ Expected fields:
 
 ```json
 {
+  "enabled": true,
   "running": true,
   "current_task_job_id": null,
   "current_task_name": null,
@@ -132,7 +133,7 @@ Expected fields:
 }
 ```
 
-有正在执行的定时任务时额外带 `current_job`（该 job 的状态快照）。
+`enabled` 是定时同步的配置开关，`running` 是调度器的运行状态；启停过渡期间两者可以不同。有正在执行的定时任务时额外带 `current_job`（该 job 的状态快照）。
 
 ## Dashboard sync APIs
 
@@ -186,7 +187,7 @@ Start full manual sync. Body may be `{}`.
 
 ### POST /api/dashboard/sync/subscribed-series
 
-Body:
+请求体可留空或传 JSON 对象。`limit` 接受非负整数和兼容的十进制数字字符串，省略或为 `0` 时沿用 `series_sync_limit`。错误的对象结构、负数、布尔值和小数返回 `400`，不创建任务。
 
 ```json
 { "limit": 50 }
@@ -231,7 +232,7 @@ Stops the active auto-sync task. 成功返回 `{ "ok": true, "message": "正在�
 
 ### POST /api/dashboard/sync/cancel
 
-Used by: 首页「停止」按钮（手动任务；定时任务走上面的 `stop-task`）。`job_id` 可放在 query 或 JSON body，缺省取最新任务。成功返回 `{ "ok": true, "job_id": "...", "message": "已请求取消" }`；没有可取消的任务 `404`；任务不存在、已结束或正在收尾 `409`。
+首页「停止」按钮用于取消手动任务，定时任务使用 `stop-task`。`job_id` 可放在查询参数或 JSON 对象中，须为非空字符串。只有未指定参数且请求体为空或 `{}` 时才取当前任务。参数冲突、未知字段或损坏的 JSON 返回 `400`，不会取消当前任务。成功返回 `{ "ok": true, "job_id": "...", "message": "已请求取消" }`。没有可取消的任务返回 `404`，任务不存在、已结束或正在收尾返回 `409`。
 
 ## Archive APIs
 
@@ -267,18 +268,17 @@ Response should include items and pagination metadata. Current frontend accepts 
 
 Used by: novel detail。
 
-Expected detail fields include:
+阅读器接口不返回原始 `raw_json`。主要字段：
 
 - `novel_id`
 - `title`
 - `caption`
 - `text_raw`：正文。以 UTF-8 输出中文，不转成 `\uXXXX`
-- `text_markdown`：只在 `text_raw` 为空时回（标题/作者/简介 + 同一份正文）；有 `text_raw` 时为 `null`，避免整本书传两遍
+- `text_markdown`：仅当 `text_raw` 为空时读取并返回 Markdown；有正文时为 `null`，避免重复读取和传输整本书。
 - `text_length`
 - `user_id`
-- `user_name`
+- `author_name`、`author_account`
 - `series_id`
-- `tags`
 - `cover_url`
 - `source_url`：Pixiv 原站地址（`https://www.pixiv.net/novel/show.php?id=<novel_id>`），由主键派生，前端不必自己拼。`series` 表同名列用 `https://www.pixiv.net/novel/series/<series_id>`。
 - bookmark/view counts where available。
@@ -351,7 +351,9 @@ Used by: 小说阅读页阅读进度恢复。每次打开都核对服务端版�
 
 Used by: novel detail and series detail。
 
-Expected fields include series metadata and novels/chapters list.
+返回系列元数据及 `novels` 章节列表，不包含各章的 `raw_json`。先按已核验目录排序，其余章节按发布时间和小说 ID 排在后面。`total_novels`、`total_text_length` 统计本地章节；`expected_count` 为远端预期章节数，未知时为 `null`，`inventory_observed` 表示是否已取得目录顺序。
+
+每章随详情返回 `reading_progress`、`reading_status`、`reading_version`、`reading_is_reset` 和 `last_read_at`（UTC），无需逐章请求阅读进度。成功响应使用 `Cache-Control: private, no-store`。章节列表只读展示，实际进度保存和冲突处理仍由阅读器负责。
 
 响应额外包含 `rescue`，其中 `expected_count`、`local_count`、`complete_count` 用于展示系列备份覆盖率。
 
@@ -381,7 +383,7 @@ Expected fields include series metadata and novels/chapters list.
 
 `personal_relation` 是布尔值，表示该条目是否带有本人主动关联的来源（`bookmark` / `subscribed_series`）。`following_user`（原始来源 `following_user_scan`）与 `user_backup` 属于批量扫描，本人未必在乎，该字段为 `false`。字段由已取出的 `sources` 派生，不额外查库。
 
-已进入「待确认删除」（`pending_deletions.status = 'pending'`）的条目不出现在本列表中：本人取消收藏 / 追更的作品以「等你决定」为准。`confirmed` 会真删本地备份，`restored` 表示用户明确保留，两者都不触发排除。人工 `include` 纠错优先于这条排除。
+已进入「待确认删除」（`pending_deletions.status = 'pending'`）的条目默认排除，人工 `include` 纠错优先。`confirmed` 代表已确认移除该来源，仍有其他来源的正文和文件会保留。`restored` 既可由用户选择「恢复并保留」产生，也可由远端重新出现触发，只有前者保留 `keep_local=1`。两种已处理状态均不触发待确认排除。
 
 ### PUT /api/dashboard/rescue-overrides/<item_type>/<item_id>
 
@@ -447,7 +449,9 @@ Token 不接受 URL 查询参数或 Cookie。只允许 `GET` / `HEAD`。限流�
 
 ### GET /api/rescue/v1/series/<series_id>/chapters
 
-查询参数：`page`、`page_size`、可选 `archive=1`。返回有完整正文的章节目录，优先按已观测的远端章序、未知章按发布时间和 ID 排在后面，与阅读页上下章一致。目录项包含 `novel_id`、`title`、`chapter_number`、`create_date`、`remote_status`、`text_length`、`tags`、`total_bookmarks`、`total_views`、`x_restrict`、`is_original`、`ai_type`、`has_cover` 与 `api_path`，正文通过小说接口按需读取。分页之外另给全部已备份章节的 `total_text_length` 与 `last_create_date`。
+查询参数：`page`、`page_size`、可选 `archive=1`。只列有正文且未被人工排除的章节，与阅读页上下章一致。已核验的远端章节按目录顺序排列；未列入该目录的本地历史章节标记 `historical=true`，按发布时间、ID 排在后面，不用于补足远端缺章。没有核验目录时，全部按发布时间、ID 排序。
+
+目录项包含 `novel_id`、`title`、`chapter_number`、`historical`、`create_date`、`remote_status`、`text_length`、`tags`、`total_bookmarks`、`total_views`、`x_restrict`、`is_original`、`ai_type`、`has_cover` 与 `api_path`，正文通过小说接口按需读取。分页之外另给全部可读章节的 `total_text_length` 与 `last_create_date`。
 
 ### GET /api/rescue/v1/series
 
@@ -464,8 +468,8 @@ Token 不接受 URL 查询参数或 Cookie。只允许 `GET` / `HEAD`。限流�
 
 系列卡片字段（两个接口相同，照搬 Pixiv 追更列表的系列卡）：
 
-- `user_id`；`chapter_count`：已备份章节数（`novel_texts.has_content = 1`，与章节目录同一口径）。
-- `last_create_date`、`latest_novel_id`：已备份章节里发布时间最晚的一章（「某日更新」「阅读最新话」）。
+- `user_id`；`chapter_count`：可读且未排除的章节数，包含历史章节，与章节目录同一口径。
+- `last_create_date`、`latest_novel_id`：已核验目录中最后一篇可读章节；目录中的章节均不可读时为 `null`，历史章节不替代最新话。尚未取得核验目录时按发布时间、ID 取最后一篇。
 - `x_restrict`：系列内各章的最大值（1 为 R-18，2 为 R-18G）；`has_cover`：与 `GET /api/rescue/v1/series/<series_id>/cover` 同一口径。
 - `author_avatar_url`：作者头像，取自同步时保存的 `users.raw_json` 的 `profile_image_urls.medium`，只在以 `https://i.pximg.net/` 开头时给出，否则为 `null`；原始 JSON 不外传。
 
@@ -547,8 +551,8 @@ Query params:
 - `page_size`
 - `category=sync|ai`
 - `days`：整数，夹到 1–90，默认 3；任务日志页提供 1 / 3 / 7 / 14 天
-- `task_type`
-- `status`（AI 创作任务）
+- `task_type`（同步任务含 `user_backup` 作者历史备份）
+- `status`（AI 任务）
 - `is_auto=true|false`（同步任务）
 
 返回统一的 `items`、`page`、`page_size`、`total` 和 `total_pages`。每项包含任务标识、类型、名称、状态、开始/结束时间、`stats` 和 `category`；`category=ai` 时数据来自 `ai_jobs` 的只读投影，其他值按同步任务查询。同步任务列表**不含日志行**（`logs`），日志行只在详情接口返回；`stats_json` / `logs_json` 原串一律不外发。
@@ -583,7 +587,9 @@ Body 是该分区的部分设置对象；夹带别区字段会被忽略而不是
 
 保存成功后，调度器只重算 cron、间隔或时区发生变化的任务的下次运行时间，其余任务保持原时刻。
 
-`sync.user_backup_users_per_run` 默认 5，控制定时备份每轮作者数，与 `auto_sync_following_novels_users_limit` 独立。`user_backup_max_pages_per_run` 留空按 200 页处理；定时备份额外限制每作者最多 2 页并保存续页。推荐默认 cron 为 `0 11 * * *`，按 `auto_sync_timezone` 求值，已保存的自定义 cron 不会自动覆盖。
+`system` 支持单独提交 `{"rescue_archive_read_enabled":true}`。保留期由 `pending_deletion_cleanup_confirmed_days` 和 `task_log_retention_days` 单独提交，不影响归档开关。待确认记录和明确保留的决定不会自动过期。
+
+关注新作的手动与定时任务都按全局作品预算处理新作队列，不使用按作者轮转的旧限制。`sync.user_backup_users_per_run` 默认 5，控制定时历史备份每轮作者数。`user_backup_max_pages_per_run` 留空按 200 页处理；定时备份额外限制每作者最多 2 页并保存续页。推荐默认 cron 为 `0 11 * * *`，按 `auto_sync_timezone` 求值，已保存的自定义 cron 不会自动覆盖。
 
 任务日志中，`pages_read` 是本轮请求页数（可能包含失败页），`resumed_users` 是从已有页游标恢复的作者数，`authors_with_more_pages` 是待续跑或重试的作者数。正常分批带 `rotation_pending`；真实失败仍显示部分完成。自动推荐库存达到 200 时返回 `skipped_reason=recommendation_backlog`、`backlog` 和 `searched=0`，手动生成不受此限制。
 
@@ -617,7 +623,7 @@ Body：
 
 `timezone` 原样回显请求值；时区无效时 `timezone_valid: false`，预览按 `effective_timezone`（`UTC`）计算，而保存设置会因该时区被拒绝。
 
-非法或超长（>200 字符）表达式返回 `200` 且 `valid: false`、`falls_back_to_interval: true`——这是校验结果而不是请求错误。空表达式额外带 `empty: true`。两种情况调度器都会静默回落到按 `*_interval_hours` 跑，界面必须把这个差别显示出来。
+非法或超长（>200 字符）表达式预览返回 `200` 且 `valid: false`、`falls_back_to_interval: true`，这是预览结果而不是保存成功。留空时 `empty: true`，可保存并按 `*_interval_hours` 运行。非空且解析失败的 cron 保存时会被拒绝；调度器只在读取到已有的无效配置时回退到间隔模式。
 
 ### GET /api/cache/status
 
@@ -629,7 +635,7 @@ Clears cache. Mutation endpoint; UI should show confirmation/status.
 
 ### POST /api/dashboard/sync/{task_type}
 
-Settings page task shortcuts。`task_type` 白名单与 `webapp.py` 的 `task_map` 一致，当前 11 项：
+设置页单任务快捷入口。白名单与 `jobs/registry.py:SCHEDULER_TASK_CONFIGS` 保持一致，当前 11 项：
 
 - `bookmark`
 - `following_users`
@@ -643,7 +649,7 @@ Settings page task shortcuts。`task_type` 白名单与 `webapp.py` 的 `task_ma
 - `preference_analyze`
 - `recommendation_run`
 
-未列出的 task_type 返回 `400` 与 `{ "error": "不支持的任务类型" }`。
+调度别名 `bookmarks` 与 `following_list` 不作为手动入口参数。请分别传 `bookmark` 和 `following_users`。未列出的任务键返回 `400` 与 `{ "ok": false, "error": "不支持的任务类型" }`。
 
 ## Pending deletion APIs
 
@@ -654,6 +660,8 @@ Query:
 - `page`、`page_size`（默认 20）
 - `item_type=novel|series`（其他值视为不过滤）。只返回 `status = 'pending'` 的记录，没有 status 参数。
 
+每个 `items` 条目包含本次影响的本地作品总数 `total_novels`、总字数 `text_length`、因仍有其他来源而保留的篇数 `protected_count`、将移除的篇数 `remove_count`，以及影响范围版本 `impact_revision`。`protected_count + remove_count = total_novels`；版本值由服务端生成，客户端不解析、不自行计算。
+
 侧栏待删除数量来自 `GET /api/dashboard/shell-data`。旧 `/api/dashboard/pending-deletions/count` 已从当前 main 工作区移除，不应新增调用。
 
 ### POST /api/dashboard/pending-deletions/detect
@@ -662,7 +670,9 @@ Starts detection job.
 
 ### POST /api/dashboard/pending-deletions/{deletion_id}/confirm
 
-Confirms local deletion.
+确认移除该收藏或追更来源，不操作 Pixiv。可选查询参数 `remove_count`（非负整数）和 `impact_revision`（列表原值）用于核对用户看到的预览；界面应同时传两者，包括 `remove_count=0` 的情况。`protected_count` 仅用于展示，无需提交。数量不合法返回 400；数量或影响范围已变化返回 409，此时要刷新并重新确认，不能自动重试。
+
+成功响应含 `ok`、`message`、`removed_count`（实际删除篇数）、`protected_count`（保留篇数）和 `archive_cleanup`。仍有其他来源的作品保留本地归档。同范围下其他账号的收藏也是独立来源，列表不返回账号来源键。旧记录不能唯一辨认收藏来源时返回 409。直接删除和确认移除遇到目录归属冲突、跨作品引用、目录链接或附件分散时也返回 409，保留归档，需人工核对。
 
 ### POST /api/dashboard/pending-deletions/{deletion_id}/restore
 

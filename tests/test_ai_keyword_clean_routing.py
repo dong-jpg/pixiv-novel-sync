@@ -154,6 +154,25 @@ def jobs(db_path: Path) -> list[dict[str, Any]]:
         db.close()
 
 
+def test_clean_signature_tracks_model_configuration_without_invoking_provider(tmp_path, http):
+    db_path = tmp_path / "signature.db"
+    identifiers = seed(db_path)
+    service = AIWritingService(db_path)
+    try:
+        first = service.keyword_clean_signature()
+        assert first and first == service.keyword_clean_signature()
+        with Database(db_path) as db:
+            db.update_ai_agent(identifiers["agent_id"], {"model": "new-model"})
+        assert service.keyword_clean_signature() != first
+        with Database(db_path) as db:
+            db.update_ai_agent(identifiers["agent_id"], {"enabled": False})
+        assert service.keyword_clean_signature() is None
+        assert http["calls"] == []
+        assert jobs(db_path) == []
+    finally:
+        service.close()
+
+
 # ── A2：数组分段内容 ─────────────────────────────────────────────
 
 

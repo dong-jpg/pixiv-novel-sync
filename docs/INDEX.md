@@ -1,6 +1,6 @@
 # 项目文档索引
 
-**最近更新：2026-11-30**
+**最近更新于 2026-12-18**
 
 当前能力和验证边界看 [项目现状](STATUS.md)，开发任务、依赖与验收标准看 [修复与优化实施计划](IMPLEMENTATION_PLAN.md)。
 
@@ -11,6 +11,7 @@ main 提供本地归档、同步、阅读、推荐、救援、作品分析、偏
 | 文档 | 内容 |
 |---|---|
 | [README](../README.md) | 功能、安装、部署与安全 |
+| [备份与归档核对](../README.md#备份与归档核对) | 在线快照、独立试恢复、空间试算、附件摘要与路径核对 |
 | [救援使用指南](RESCUE_USER_GUIDE.md) | 救援 Token、用户脚本安装与排查 |
 | [模型路由指南](MODEL_ROUTING_GUIDE.md) | Provider、模型目录、模型池、调用预算 |
 | [偏好学习指南](PREFERENCE_LEARNING_GUIDE.md) | 作品报告、读后评价、AI 偏好 / XP 画像、全库批次与持续自动分析 |
@@ -24,6 +25,8 @@ main 提供本地归档、同步、阅读、推荐、救援、作品分析、偏
 | 文档 | 内容 |
 |---|---|
 | [开发约定](../CLAUDE.md) | 架构、协议、易错点与代码约定 |
+| [仓库工作约定](../AGENTS.md) | 目录、开发环境、测试和提交规范 |
+| [贡献指南](../CONTRIBUTING.md) | 环境准备、提交前检查、问题报告与脱敏要求 |
 | [统一需求与 OUT 决策](UNIFIED_PROJECT_REQUIREMENTS.md) | 需求基线；§1.3 列出明确不做的项 |
 | [任务系统](JOB_SYSTEM.md) | 任务流水线、调度、抢占与恢复；新增任务类型的清单 |
 | [前端 API 契约](frontend-api-contract.md) | 接口、参数与错误体 |
@@ -44,4 +47,4 @@ main 提供本地归档、同步、阅读、推荐、救援、作品分析、偏
 
 - 当前行为以代码和回归测试为准；每次功能变化同步指南、契约、计划与状态，不再新增独立报告。
 - 真实 Pixiv / Provider、生产迁移、浏览器与移动端验收必须注明环境，不能由离线测试全绿推断完成。
-- 部分测试直接断言文档内容（见 CLAUDE.md 的 Conventions），改 README、本索引或活跃文档时一并跑 `python -m pytest tests/test_main_readme_branding.py tests/test_ai_model_docs.py tests/test_rescue_userscript_install.py -q`。
+- 部分测试直接断言文档内容，改 README、本索引或活跃文档时一并跑 `python -m pytest tests/test_main_readme_branding.py tests/test_ai_model_docs.py tests/test_rescue_userscript_install.py tests/test_work_analysis_docs.py -q`。

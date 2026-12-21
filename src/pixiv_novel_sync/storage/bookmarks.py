@@ -80,7 +80,3 @@ class BookmarksMixin:
             "page": page, "page_size": page_size,
             "total": total, "total_pages": total_pages, "category": "bookmark",
         }
-
-    def get_all_novel_ids(self) -> list[int]:
-        rows = self.conn.execute("SELECT novel_id FROM novels ORDER BY novel_id").fetchall()
-        return [row[0] for row in rows]

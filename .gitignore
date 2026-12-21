@@ -29,8 +29,11 @@ Thumbs.db
 !.env.example
 config/config.yaml
 config/config.yaml.bak
+/config/deploy.env
 /data/
 /logs/
+*.log
+*.log.*
 *.db
 *.sqlite
 *.sqlite3
@@ -44,7 +47,6 @@ config/config.yaml.bak
 *.sqlite-journal
 *.sqlite3-journal
 /config/config.yaml.bak.*
-/audit*.log
 /backup*.tar.zst
 
 # Local agent state

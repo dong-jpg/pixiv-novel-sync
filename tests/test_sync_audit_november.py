@@ -66,6 +66,59 @@ def test_broken_watchlist_does_not_create_or_clear_candidates(feed, monkeypatch,
     assert [row[0] for row in feed.db.conn.execute('SELECT item_id FROM pending_deletions')] == [900]
 
 
+def test_watchlist_has_independent_cancellable_page_delay(feed, monkeypatch):
+    feed.settings.sync.delay_seconds_between_pages = 30
+    feed.settings.pixiv.web_cookie = 'fixture'
+    service = BookmarkNovelSyncService(feed.api, feed.db, feed.service.storage, feed.settings)
+    pages = iter([900, 901])
+    waits = []
+
+    def page(*args, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: {'error': False, 'body': {'page': {
+            'watchedSeriesIds': [next(pages)], 'maxPage': 2, 'total': 2,
+        }}})
+
+    def wait(seconds, stop_requested, interval):
+        waits.append(seconds)
+        assert not stop_requested()
+
+    monkeypatch.setattr('requests.get', page)
+    monkeypatch.setattr('pixiv_novel_sync.rate_limiter.cancellable_sleep', wait)
+    assert service._fetch_remote_subscribed_series_ids() == {900, 901}
+    assert len(waits) == 1 and 0 < waits[0] <= 3
+    assert service.rate_limiter.default_delay == 30 and service.rate_limiter._last_request_time == 0
+
+
+def test_valid_watchlist_clears_returned_series_candidate(feed, monkeypatch):
+    from pixiv_novel_sync.sync.subscribed_series import _series_list
+
+    _seed_subscribed_series(feed.db, 1)
+    feed.db.add_pending_deletion("series", 900, "unfollowed_series", "系列", "作者", "")
+    feed.settings.pixiv.web_cookie = "fixture"
+    payload = {"error": False, "body": {"page": {"watchedSeriesIds": [900], "maxPage": 1, "total": 1}}}
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: SimpleNamespace(
+        status_code=200, json=lambda: payload,
+    ))
+
+    stats = {}
+    observed = _series_list(feed.service, None, stats)
+
+    assert [item["series_id"] for item in observed] == ["900"]
+    assert stats["cleaned"] == 1
+    assert feed.db.conn.execute("SELECT status FROM pending_deletions WHERE item_id=900").fetchone()[0] == "restored"
+
+
+def test_unfollow_detection_requires_matching_series_detail_identity(feed):
+    _seed_subscribed_series(feed.db, 1)
+    feed.service._fetch_remote_subscribed_series_ids = lambda: {9999}
+    feed.api.novel_series = lambda series_id, **kwargs: {"novel_series_detail": {"title": "missing id"}}
+
+    stats = feed.service.detect_unfollowed_series()
+
+    assert stats["incomplete"] and stats["aborted_reason"] == "detail_unavailable"
+    assert feed.db.get_pending_deletion_count() == 0
+
+
 @pytest.mark.parametrize('limit', [1, 2, 4])
 def test_series_restarts_with_bounded_pages_and_rejects_short_terminal(feed, limit):
     series_id = _seed_subscribed_series(feed.db, 1)[0]
@@ -134,6 +187,10 @@ def test_content_gap_survives_quiet_round_and_retries_only_body(feed, monkeypatc
     assert quiet['history_missing_bodies'] == 1 and quiet['pages_read'] == 0
     key = f'999:{AUTHOR_ID}'
     state = feed.db.get_watermark('user_backup_page', key)
+    feed.db.update_watermark('user_backup_page', dict(state, content_retry_at=None), key)
+    monkeypatch.setattr(BookmarkNovelSyncService, '_sync_novel', lambda *args, **kw: pytest.fail('缺失重试时间时仍应冷却七天'))
+    quiet = quick_sync.run_scheduled_user_backup(feed.settings, include_private=True)
+    assert quiet['history_missing_bodies'] == 1 and quiet['pages_read'] == 0
     feed.db.update_watermark('user_backup_page', dict(state, content_retry_at='2000-01-01'), key)
     monkeypatch.setattr(BookmarkNovelSyncService, '_sync_novel', original)
     feed.settings.sync.download_assets = False
@@ -191,6 +248,10 @@ def test_snapshot_batch_preserves_file_checks_and_reduces_point_queries(feed):
     assert feed.service.sync(999, ['public'])['skipped'] == 30
     feed.db.conn.set_trace_callback(None)
     assert len(reads) < 25
+    assert not any(statement.startswith('SELECT 1 FROM sources WHERE') for statement in reads)
+    feed.db.conn.execute("DELETE FROM sources WHERE novel_id=101 AND source_key='999'")
+    assert feed.service.sync(999, ['public'])['skipped'] == 30
+    assert feed.db.conn.execute("SELECT 1 FROM sources WHERE novel_id=101 AND source_key='999'").fetchone()
     row = feed.db.get_novel_detail(101)
     feed.service.storage.get_novel_cover_path(row).unlink()
     assert feed.service.sync(999, ['public'])['assets_downloaded'] == 1

@@ -905,6 +905,90 @@ def test_delete_historical_series_route_keeps_current_chapter_and_reclassifies(
         db.close()
 
 
+def test_confirm_removal_keeps_independently_archived_chapters(app, client):
+    db = Database(Path(app.config["PIXIV_DB_PATH"]))
+    try:
+        db.conn.execute("UPDATE novels SET series_id=20 WHERE novel_id=11")
+        db.upsert_source(SourceRecord(21, "bookmark_public", "1"))
+        db.upsert_source(SourceRecord(21, "subscribed_series", "20"))
+        db.upsert_source(SourceRecord(11, "subscribed_series", "20"))
+        db.add_pending_deletion("series", 20, "已取消追更", "救援系列", "作者", "")
+        item = client.get("/api/dashboard/pending-deletions").get_json()["items"][0]
+        assert (item["total_novels"], item["protected_count"], item["remove_count"]) == (2, 1, 1)
+        url = f"/api/dashboard/pending-deletions/{item['id']}/confirm"
+        assert client.post(url + "?remove_count=2").status_code == 409
+        db.conn.execute("UPDATE novels SET meta_hash='updated' WHERE novel_id=11")
+        db.conn.commit()
+        assert client.post(url, query_string={"impact_revision": item["impact_revision"]}).status_code == 409
+        assert db.get_pending_deletion_count() == 1
+        item = db.list_pending_deletions()["items"][0]
+        result = client.post(url, query_string={"impact_revision": item["impact_revision"], "remove_count": 1})
+        assert result.status_code == 200
+        assert result.get_json()["removed_count"] == result.get_json()["protected_count"] == 1
+        assert db.get_novel_detail(11) is None
+        retained = db.get_novel_detail(21)
+        assert retained["series_id"] is None and retained["text_raw"] == "系列正文"
+        assert [row[0] for row in db.conn.execute("SELECT source_type FROM sources WHERE novel_id=21")] == ["bookmark_public"]
+        assert db.conn.execute("SELECT status FROM pending_deletions WHERE id=?", (item["id"],)).fetchone()[0] == "confirmed"
+    finally:
+        db.close()
+
+
+def test_confirm_bookmark_only_removes_one_source(app, client):
+    db = Database(Path(app.config["PIXIV_DB_PATH"]))
+    try:
+        db.upsert_source(SourceRecord(10, "user_backup", "1"))
+        db.add_pending_deletion("novel", 10, "取消收藏", "小说", "作者", "", "bookmark_public")
+        item = db.list_pending_deletions()["items"][0]
+        assert item["remove_count"] == 0
+        assert client.get('/api/dashboard/novels/10').get_json()['rescue']['pending_removal'] is True
+        assert '仍有其他来源的作品会保留' in client.get('/dashboard/novels/10').get_data(as_text=True)
+        response = client.post(f"/api/dashboard/pending-deletions/{item['id']}/confirm?remove_count=0")
+        assert response.status_code == 200
+        assert db.get_novel_detail(10)["text_raw"] == "正文"
+        assert [row[0] for row in db.conn.execute("SELECT source_type FROM sources WHERE novel_id=10")] == ["user_backup"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize('owner', ['1', None])
+def test_confirm_bookmark_keeps_other_owners_and_rejects_ambiguous_legacy_records(app, client, owner):
+    with Database(Path(app.config['PIXIV_DB_PATH'])) as db:
+        db.upsert_source(SourceRecord(10, 'bookmark_public', '2'))
+        db.add_pending_deletion('novel', 10, '取消收藏', '小说', '作者', '', 'bookmark_public', owner)
+        item = db.list_pending_deletions()['items'][0]
+        assert item['protected_count'] == 1 and item['remove_count'] == 0
+        assert 'source_key' not in item
+        url = f"/api/dashboard/pending-deletions/{item['id']}/confirm"
+        db.upsert_source(SourceRecord(10, 'bookmark_public', '3'))
+        assert client.post(url, query_string={'impact_revision': item['impact_revision']}).status_code == 409
+        current = db.list_pending_deletions()['items'][0]
+        response = client.post(url, query_string={'impact_revision': current['impact_revision']})
+        assert response.status_code == (200 if owner else 409)
+        assert db.get_pending_deletion_count() == (0 if owner else 1)
+        assert db.get_novel_detail(10)['text_raw'] == '正文'
+        keys = {row[0] for row in db.conn.execute('SELECT source_key FROM sources WHERE novel_id=10')}
+        assert keys == ({'2', '3'} if owner else {'1', '2', '3'})
+
+
+def test_keep_local_survives_cleanup_until_remote_returns(app, client):
+    db = Database(Path(app.config["PIXIV_DB_PATH"]))
+    try:
+        candidate = ("novel", 10, "取消收藏", "小说", "作者", "", "bookmark_public")
+        assert db.add_pending_deletion(*candidate)
+        db.restore_pending_deletion_atomic(db.list_pending_deletions()["items"][0]["id"])
+        db.conn.execute("UPDATE pending_deletions SET restored_at=datetime('now','-60 days')")
+        db.conn.commit()
+        assert db.cleanup_old_pending_deletions()["cleaned_up"] == 0
+        assert '直到同步重新发现' in client.get('/dashboard/settings/system').get_data(as_text=True)
+        assert not db.add_pending_deletion(*candidate)
+        assert db.cleanup_stale_pending({10}, "novel") == 1
+        assert db.add_pending_deletion(*candidate)
+        assert db.get_pending_deletion_count() == 1
+    finally:
+        db.close()
+
+
 def test_confirm_pending_series_consumes_delete_series_chapter_ids(
     app,
     client,
@@ -942,7 +1026,7 @@ def test_confirm_pending_series_consumes_delete_series_chapter_ids(
     deleted_ids: list[int] = []
     refreshed_ids: list[int] = []
     original_delete_series = Database.delete_series
-    original_refresh = Database.refresh_rescue_item
+    original_refresh = Database.refresh_rescue_scope
 
     def capture_delete(self, series_id: int):
         result = original_delete_series(self, series_id)
@@ -954,16 +1038,16 @@ def test_confirm_pending_series_consumes_delete_series_chapter_ids(
         deleted_ids.extend(result)
         return result
 
-    def capture_refresh(self, item_type: str, item_id: int):
-        if item_type == "novel":
+    def capture_refresh(self, series_ids=(), novel_ids=()):
+        for item_id in novel_ids:
             assert self.conn.execute(
                 "SELECT 1 FROM novels WHERE novel_id = ?", (item_id,)
             ).fetchone() is None
-            refreshed_ids.append(item_id)
-        return original_refresh(self, item_type, item_id)
+            refreshed_ids.append(int(item_id))
+        return original_refresh(self, series_ids, novel_ids)
 
     monkeypatch.setattr(Database, "delete_series", capture_delete)
-    monkeypatch.setattr(Database, "refresh_rescue_item", capture_refresh)
+    monkeypatch.setattr(Database, "refresh_rescue_scope", capture_refresh)
 
     response = client.post(f"/api/dashboard/pending-deletions/{deletion_id}/confirm")
 
@@ -1078,14 +1162,14 @@ def test_delete_series_refresh_failure_rolls_back_and_can_retry(
     finally:
         db.close()
 
-    original_refresh = Database.refresh_rescue_item
+    original_refresh = Database.refresh_rescue_scope
 
-    def fail_on_second(self, item_type: str, item_id: int):
-        if item_type == "novel" and item_id == 62:
+    def fail_on_second(self, series_ids=(), novel_ids=()):
+        if 62 in {int(value) for value in novel_ids}:
             raise RuntimeError("第二章刷新失败")
-        return original_refresh(self, item_type, item_id)
+        return original_refresh(self, series_ids, novel_ids)
 
-    monkeypatch.setattr(Database, "refresh_rescue_item", fail_on_second)
+    monkeypatch.setattr(Database, "refresh_rescue_scope", fail_on_second)
     failed = client.delete("/api/dashboard/series/60")
     assert failed.status_code == 500
 
@@ -1101,7 +1185,7 @@ def test_delete_series_refresh_failure_rolls_back_and_can_retry(
     finally:
         db.close()
 
-    monkeypatch.setattr(Database, "refresh_rescue_item", original_refresh)
+    monkeypatch.setattr(Database, "refresh_rescue_scope", original_refresh)
     succeeded = client.delete("/api/dashboard/series/60")
     assert succeeded.status_code == 200
 
@@ -1141,11 +1225,11 @@ def test_confirm_pending_series_refresh_failure_keeps_pending_record(
     finally:
         db.close()
 
-    original_refresh = Database.refresh_rescue_item
+    original_refresh = Database.refresh_rescue_scope
     monkeypatch.setattr(
         Database,
-        "refresh_rescue_item",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("待确认刷新失败")),
+        "refresh_rescue_scope",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("待确认刷新失败")),
     )
 
     failed = client.post(f"/api/dashboard/pending-deletions/{deletion_id}/confirm")
@@ -1165,7 +1249,7 @@ def test_confirm_pending_series_refresh_failure_keeps_pending_record(
     finally:
         db.close()
 
-    monkeypatch.setattr(Database, "refresh_rescue_item", original_refresh)
+    monkeypatch.setattr(Database, "refresh_rescue_scope", original_refresh)
     succeeded = client.post(f"/api/dashboard/pending-deletions/{deletion_id}/confirm")
     assert succeeded.status_code == 200
 

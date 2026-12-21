@@ -1,4 +1,18 @@
-FROM python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG INSTALL_BROWSER=false
+FROM ${PYTHON_IMAGE} AS build
+ARG INSTALL_BROWSER
+WORKDIR /build
+COPY pyproject.toml setup.py README.md LICENSE ./
+COPY src/ ./src/
+RUN case "$INSTALL_BROWSER" in \
+      true) package='.[browser]' ;; \
+      false) package='.' ;; \
+      *) echo 'INSTALL_BROWSER must be true or false' >&2; exit 1 ;; \
+    esac && python -m pip install --no-cache-dir --prefix=/install "$package"
+
+FROM ${PYTHON_IMAGE}
+ARG INSTALL_BROWSER
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -16,12 +30,10 @@ RUN apt-get update \
     && groupadd --gid 1000 pixiv \
     && useradd --uid 1000 --gid pixiv --create-home pixiv
 
-COPY pyproject.toml README.md LICENSE ./
-COPY src/ ./src/
-RUN python -m pip install .
+COPY --from=build /install/ /usr/local/
+RUN python -c 'import sqlite3, pixiv_novel_sync.webapp; db = sqlite3.connect(":memory:"); db.execute("CREATE VIRTUAL TABLE novels USING fts5(body)"); db.execute("SELECT value FROM json_each(?)", ("[1]",)); print("SQLite", sqlite3.sqlite_version)'
 
 # 自动登录/刷新 Cookie 才需要浏览器；默认镜像可手动粘贴 Token 和 Cookie。
-ARG INSTALL_BROWSER=false
 RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
       python -m playwright install --with-deps chromium \
       && chmod -R a+rX /opt/playwright \

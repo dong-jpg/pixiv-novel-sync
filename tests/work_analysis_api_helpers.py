@@ -17,6 +17,8 @@ BASE = "/api/dashboard/work-analyses"
 
 
 class RecordingCoordinator:
+    admission_ready = True
+
     def __init__(self, db_factory):
         self.db_factory = db_factory
         self.wakes = []

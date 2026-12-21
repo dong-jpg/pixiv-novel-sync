@@ -119,7 +119,7 @@ def run_scheduled_user_backup(
             refreshed = service.sync_following_list(_build_cancel_progress_callback(stop_requested))
             members = read_following_snapshot(db, owner)
             if refreshed.get("incomplete") or members is None:
-                return {"incomplete": True, "aborted_reason": "following_snapshot_unavailable", "novels": 0}
+                return {"incomplete": True, "aborted_reason": refreshed.get('aborted_reason') or "following_snapshot_unavailable", "novels": 0}
         public_ids = {user.id for user in members}
         user_ids = sorted(public_ids)
         if include_private:
@@ -131,7 +131,7 @@ def run_scheduled_user_backup(
                 refreshed = service.sync_following_list(_build_cancel_progress_callback(stop_requested), "private")
                 private_members = read_following_snapshot(db, owner, "private")
                 if refreshed.get("incomplete") or private_members is None:
-                    return {"incomplete": True, "aborted_reason": "following_snapshot_unavailable", "novels": 0}
+                    return {"incomplete": True, "aborted_reason": refreshed.get('aborted_reason') or "following_snapshot_unavailable", "novels": 0}
             user_ids = sorted(set(user_ids) | {user.id for user in private_members})
         total_users = len(user_ids)
         watermark = db.get_watermark("user_backup_rotation_v2", str(owner)) or {}
@@ -156,7 +156,8 @@ def run_scheduled_user_backup(
                 if gaps and author_id in member_ids:
                     gap_counts[author_id] = gaps
                     if completed_at and version == CURSOR_VERSION and job_services._iso_age_days(completed_at) < 30:
-                        gap_retries[author_id] = retry_at or ""
+                        if retry_at or job_services._iso_age_days(completed_at) >= 7:
+                            gap_retries[author_id] = retry_at or ""
                 if last_enumerated or completed_at:
                     enumerated_ids.add(author_id)
                     if version == CURSOR_VERSION and job_services._iso_age_days(last_enumerated or completed_at) < 30:
@@ -193,6 +194,7 @@ def run_scheduled_user_backup(
         pages_read = resumed_users = 0
         if batch and api is None:
             api = job_services._login(settings, stop_requested=stop_requested)
+        retry_service = None
         for index, user_id in enumerate(batch):
             if stop_requested is not None and stop_requested():
                 stopped = True
@@ -205,7 +207,8 @@ def run_scheduled_user_backup(
                 )
             try:
                 if user_id in gap_retries and user_id in completed_ids:
-                    retry_service = BookmarkNovelSyncService(api, db, FileStorage(settings), settings, stop_requested)
+                    if retry_service is None:
+                        retry_service = BookmarkNovelSyncService(api, db, FileStorage(settings), settings, stop_requested)
                     stats = _retry_history_content(retry_service, owner, user_id, user_id not in public_ids)
                 else:
                     stats = job_services.run_user_backup_task(

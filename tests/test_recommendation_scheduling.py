@@ -327,3 +327,44 @@ def test_recommendation_backlog_only_suppresses_automatic_network_work(tmp_path,
         assert len(calls) == 2
     finally:
         db.close()
+
+
+def test_expiry_before_inventory_preserves_feedback_and_only_fills_shortfall(tmp_path, monkeypatch):
+    from pixiv_novel_sync.jobs.tasks import execute_task
+    from pixiv_novel_sync.recommendations import RecommendationService
+    from pixiv_novel_sync.storage_db import Database
+    from test_recommendations import make_settings
+
+    settings = make_settings(tmp_path)
+    with Database(settings.storage.db_path) as db:
+        db.init_schema()
+        profile = db.create_preference_profile({"name": "offline", "is_default": True,
+            "profile": {"search_strategy": {"primary_tags": ["tag"]}}})
+        other = db.create_preference_profile({"name": "other"})
+        run = db.create_recommendation_run(profile, {})
+        db.conn.executemany("INSERT INTO recommendation_items(run_id,profile_id,item_type,novel_id,title,tags_json,matched_json) "
+                            "VALUES(?,?,'novel',?,'offline','[]','{}')", [(run, profile, novel) for novel in range(1, 205)])
+        db.conn.execute("UPDATE recommendation_items SET created_at=datetime('now','-15 days') WHERE novel_id<=7")
+        db.conn.execute("UPDATE recommendation_items SET profile_id=? WHERE novel_id=1", (other,))
+        db.conn.execute("UPDATE recommendation_items SET status='saved' WHERE novel_id=2")
+        db.create_recommendation_feedback({"item_type": "novel", "novel_id": 3, "feedback_type": "interested"})
+        db.create_recommendation_feedback({"item_type": "novel", "novel_id": 4, "feedback_type": "saved"})
+        calls = []
+
+        def search(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(novels=[SimpleNamespace(id=identity, text_length=8000, title=str(identity),
+                tags=[], user=SimpleNamespace(id=identity, name="author")) for identity in range(501, 510)], next_url=None)
+
+        monkeypatch.setattr(RecommendationService, "_login_api", lambda self: SimpleNamespace(search_novel=search, parse_qs=lambda url: None))
+        context = {"job": SimpleNamespace(spec=SimpleNamespace(source=JobSource.SCHEDULER))}
+        result = execute_task("recommendation_run", settings, context)
+        assert result["expired_items"] == 3 and result["backlog"] == 199
+        assert result["saved"] == result["searched"] == 1 and len(calls) == 1
+        assert {item["novel_id"] for item in db.list_recommendation_items("expired")} == {5, 6, 7}
+        assert {5, 6, 7} <= db.get_recommendation_filter_state()["recommended_novel_ids"]
+        assert all(item["status"] != "expired" for item in db.list_recommendation_items(limit=250))
+        assert [tuple(row) for row in db.conn.execute("SELECT novel_id,status FROM recommendation_items WHERE novel_id<=4 ORDER BY novel_id")] == [
+            (1, "new"), (2, "saved"), (3, "new"), (4, "new")]
+        assert execute_task("recommendation_run", settings, context)["skipped_reason"] == "recommendation_backlog"
+        assert len(calls) == 1

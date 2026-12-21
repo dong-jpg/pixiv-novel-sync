@@ -318,6 +318,21 @@ test('logout: a request pending across desktop/mobile cannot be submitted twice'
   assert.equal(h.window.location.href, '/api/auth/login');
 });
 
+test('sidebar footer shows configured auto-sync state, falling back for older APIs', async () => {
+  const h = harness(), footer = h.mount('app-sidebar-footer');
+  h.context.fetch = async url => url.endsWith('/auto-sync/status')
+    ? json({enabled: false, running: true})
+    : json({current_user: null});
+  await footer.start();
+  assert.equal(footer.state.autoSyncRunning.value, false);
+  h.context.fetch = async url => url.endsWith('/auto-sync/status')
+    ? json({running: true})
+    : json({current_user: null});
+  const legacyFooter = h.mount('app-sidebar-footer');
+  await legacyFooter.start();
+  assert.equal(legacyFooter.state.autoSyncRunning.value, true);
+});
+
 test('modal: closeOnBackdrop defaults true; false blocks only backdrop, not Escape', async () => {
   const h = harness();
   assert.equal(h.components.get('app-modal').props.closeOnBackdrop?.default, true);

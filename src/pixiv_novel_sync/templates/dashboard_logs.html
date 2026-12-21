@@ -70,6 +70,7 @@
         自动刷新
       </label>
       <span v-if="autoRefresh && modalOpen" class="text-xs text-amber-700">详情打开时暂停自动刷新</span>
+      <span v-if="refreshError" role="status" class="text-xs text-amber-700">{{ refreshError }}</span>
     </div>
   </div>
 
@@ -367,7 +368,7 @@
     background-size: 1.5em 1.5em;
   }
 </style>
-<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_job_diagnostics.js"></script>
+<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_job_diagnostics.js?v=b32e8e5ac287"></script>
 <script nonce="{[ csp_nonce() ]}">
   initVueApp({
     setup() {
@@ -402,6 +403,7 @@
         { value: 'user_status', label: '检查用户状态' },
         { value: 'novel_status', label: '检查小说状态' },
         { value: 'series_status', label: '检查系列状态' },
+        { value: 'user_backup', label: '作者历史备份' },
         { value: 'pending_deletion_detection', label: '检测取消' },
         { value: 'preference_analyze', label: '增量分析本地偏好' },
         { value: 'work_analysis', label: '分析作品' },
@@ -422,7 +424,10 @@
       });
       watch(filters, () => applyFilter(), { deep: true });
       const autoRefresh = ref(false);
+      const refreshError = ref('');
       let refreshInterval = null;
+      let listGeneration = 0;
+      let refreshing = false;
 
       // Modal State
       const modalOpen = ref(false);
@@ -474,9 +479,15 @@
       });
 
       // Fetchers
-      const fetchData = async () => {
-        loading.value = true;
-        error.value = null;
+      const fetchData = async (silent = false) => {
+        if (detailDisposed || (silent && (refreshing || loading.value || modalOpen.value || document.hidden))) return;
+        const generation = ++listGeneration;
+        refreshing = true;
+        if (!silent) {
+          loading.value = true;
+          error.value = null;
+          refreshError.value = '';
+        }
         try {
           const params = new URLSearchParams({
             page: page.value,
@@ -493,16 +504,23 @@
           }
 
           const res = await fetch(`/api/dashboard/logs?${params}`);
-          if (!res.ok) throw new Error('网络请求失败');
-          const data = await res.json();
-
-          items.value = data.items || [];
+          const data = await window.readJson(res);
+          if (generation !== listGeneration || detailDisposed) return;
+          if (!res.ok || data?.ok === false || !Array.isArray(data?.items)) throw new Error('日志加载失败，请稍后重试');
+          refreshError.value = '';
+          error.value = null;
+          items.value = data.items;
           page.value = data.page || 1;
           totalPages.value = data.total_pages || 1;
           totalItems.value = data.total || 0;
         } catch (e) {
-          error.value = e.message;
+          if (generation !== listGeneration || detailDisposed) return;
+          if (silent) refreshError.value = '自动刷新失败，已保留上次结果';
+          else error.value = e.message;
         } finally {
+          if (generation !== listGeneration || detailDisposed) return;
+          refreshing = false;
+          if (silent) return;
           window.writeListQuery({
             category: filters.category,
             task_type: filters.task_type,
@@ -516,22 +534,8 @@
       };
 
       const silentFetchData = async () => {
-        if (loading.value || modalOpen.value) return;
-        try {
-          const params = new URLSearchParams({ page: page.value, page_size: 20, days: filters.days, category: filters.category });
-          if (filters.task_type) params.append('task_type', filters.task_type);
-          if (filters.category === 'ai') {
-            if (filters.status) params.append('status', filters.status);
-          } else {
-            if (filters.source === 'manual') params.append('is_auto', 'false');
-            if (filters.source === 'auto') params.append('is_auto', 'true');
-          }
-          const res = await fetch(`/api/dashboard/logs?${params}`);
-          const data = await res.json();
-          items.value = data.items || [];
-          totalItems.value = data.total || 0;
-          totalPages.value = data.total_pages || 1;
-        } catch(e) {}
+        await fetchData(true);
+        return !refreshError.value;
       };
 
       const closeDetail = () => {
@@ -727,6 +731,7 @@
 
       const formatResult = (log) => {
         if (log.status === 'running') return '-';
+        if (log.status === 'cancelled') return '已取消';
         if (log.status === 'failed') {
           const msg = log.error_message || '未知错误';
           return `失败: ${msg.substring(0, 20)}${msg.length > 20 ? '...' : ''}`;
@@ -737,6 +742,17 @@
         if (s.authors_complete_at_last_scan != null && s.users_total != null) parts.push(`最近核验正文齐全 ${s.authors_complete_at_last_scan}/${s.users_total} 位作者`);
         if (s.history_missing_bodies) parts.push(`正文待补 ${s.history_missing_bodies} 篇`);
         if (s.series_detail_errors) parts.push(`${s.series_detail_errors} 个系列详情获取失败`);
+        if (s.series_inventory_verified) parts.push(`完整核验 ${s.series_inventory_verified} 个目录`);
+        if (s.series_inventory_reused) parts.push(`复用 ${s.series_inventory_reused} 个目录`);
+        if (s.series_page_requests) parts.push(`系列请求 ${s.series_page_requests} 次`);
+        if (s.deleted_deferred) parts.push(`${s.deleted_deferred} 个已删除系列待复查`);
+        if (log.task_type === 'recommendation_run') {
+          if (s.network_requests != null) parts.push(`请求 ${s.network_requests} 次`);
+          if (s.series_cache_hits) parts.push(`复用系列统计 ${s.series_cache_hits} 次`);
+          if (s.budget_exhausted) parts.push('本轮预算已用完');
+        }
+        if (s.feed_anchor_resets) parts.push(`新作列表变动，重新定位 ${s.feed_anchor_resets} 次`);
+        if (s.feed_backlog) parts.push('新作历史页待续扫');
         if (log.status === 'partial') {
           // 同步任务：熔断中止/本轮没跑完；AI 任务没有 stats，沿用原文案
           const reason = log.stats && log.stats.aborted_reason;
@@ -745,9 +761,14 @@
           return ['部分结果已保留', ...parts].join(', ');
         }
         if (log.stats) {
-          if (s.feed_backlog) parts.push('新作历史页待续扫');
           if (s.oldest_body_check_days != null) parts.push(`最久未复查 ${s.oldest_body_check_days} 天`);
-          if (s.skipped_reason === 'recommendation_backlog') return `待阅读 ${s.backlog} 条，本轮未检索`;
+          if (s.expired_items) parts.push(`过期 ${s.expired_items} 条`);
+          if (s.skipped_reason === 'recommendation_backlog') return [...parts, `待阅读 ${s.backlog} 条，本轮未检索`].join('，');
+          if (log.task_type === 'recommendation_run' && s.saved != null) parts.push(`已推荐 ${s.saved} 条`);
+          if (s.keyword_clean_status) {
+            const result = { succeeded: '完成', cached: '已复用', no_input: '无输入', unchanged: '无变化', disabled: '未启用', failed: '失败', backoff: '等待重试' };
+            parts.push(`关键词清洗${result[s.keyword_clean_status] || '状态未知'}`);
+          }
           if (s.authors_with_more_pages) parts.push(`${s.authors_with_more_pages} 位作者待续页`);
           if (s.novels_synced ?? s.novels) parts.push(`${s.novels_synced ?? s.novels}本`);
           if (s.users_synced ?? s.users) parts.push(`${s.users_synced ?? s.users}人`);
@@ -768,7 +789,7 @@
           }
           return parts.length ? parts.join(', ') : '完成';
         }
-        return log.status === 'cancelled' ? '已取消' : '完成';
+        return '完成';
       };
 
       const resultClass = (log) => {
@@ -810,10 +831,16 @@
       };
 
       watch(autoRefresh, (val) => {
+        refreshInterval?.();
         if (val) {
-          refreshInterval = setInterval(silentFetchData, 10000);
+          refreshInterval = window.createVisiblePoller(silentFetchData, 10000);
         } else {
-          clearInterval(refreshInterval);
+          refreshInterval = null;
+          refreshError.value = '';
+          if (refreshing && !loading.value) {
+            ++listGeneration;
+            refreshing = false;
+          }
         }
       });
 
@@ -822,12 +849,13 @@
       });
 
       onUnmounted(() => {
+        ++listGeneration;
         detailDisposed = true; closeDetail();
-        clearInterval(refreshInterval);
+        refreshInterval?.();
       });
 
       return {
-        items, loading, error, page, totalPages, totalItems, filters, autoRefresh,
+        items, loading, error, page, totalPages, totalItems, filters, autoRefresh, refreshError,
         taskTypeOptions,
         modalOpen, detailLoading, selectedLog, modalTitle,
         jobDiagnostics, showLegacyAiContent, detailInput, detailOutput, usageStatusLabel, usageFields, planFields, displayPlanValue,

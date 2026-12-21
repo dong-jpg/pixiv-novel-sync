@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
@@ -11,10 +12,10 @@ from typing import Any, Callable, Iterable, TypeVar
 from pixivpy3 import AppPixivAPI
 import requests
 
-from . import pixiv_fetch as _pixiv_fetch
 from .models import AssetRecord, NovelRecord, NovelTextRecord, SourceRecord, UserRecord
 from .pixiv_fetch import (
     PixivFetchError,
+    _RATE_LIMIT_ERROR_TOKENS,
     _pixiv_content_unavailable_reason,
     fetch_novel,
 )
@@ -26,15 +27,17 @@ from .sync.archive_files import reconcile_bookmark_scope, restore_text_outputs
 from .sync.bookmark_pages import read_bookmark_page
 from .sync.pages import as_object, field, read_list_page
 from .utils_env import secure_atomic_write, update_env_keys
-from .sync.following_snapshot import read_following_snapshot, save_following_snapshot
+from .sync.following_snapshot import save_following_snapshot
 from .sync.utils import (
     apply_pixiv_retry_patch,
     next_user_page_query,
+    positive_pixiv_id,
     response_is_pixiv_error_page,
     response_is_auth_failed,
     response_is_rate_limited,
     _to_plain,
-    _filename_from_url,
+    asset_filename,
+    recorded_asset_filename,
     _empty_stats,
     _merge_stats,
 )
@@ -42,12 +45,6 @@ from .utils_hashing import stable_json_dumps
 from .utils_text import to_markdown
 
 logger = logging.getLogger(__name__)
-
-# 兼容既有辅助函数导入；抓取和规范化实现统一归 pixiv_fetch 所有。
-PixivErrorPage = _pixiv_fetch.PixivErrorPage
-_parse_pixiv_error_json = _pixiv_fetch._parse_pixiv_error_json
-_stable_meta_for_hash = _pixiv_fetch._stable_meta_for_hash
-_RATE_LIMIT_ERROR_TOKENS = _pixiv_fetch._RATE_LIMIT_ERROR_TOKENS
 
 # 认证失败错误码（token 过期/被拒）：确定性错误，重试该次调用无意义。
 # 引擎层拿不到重登入口（api 由调用方注入），正确的动作是立即中止本轮并让
@@ -81,6 +78,14 @@ class SyncRateLimited(SyncAccountError):
     message = "Pixiv 请求已被限流"
 
 
+def _list_failure(result: Any) -> str:
+    if response_is_auth_failed(result):
+        return "auth_failed"
+    if response_is_rate_limited(result):
+        return "rate_limited"
+    return "fetch_failed"
+
+
 # 关注列表枚举（user_following）专用的翻页上限，每页 30 人 ⇒ 50 页 = 1500 人。
 # 它只是自引用 next_url 死循环的兜底，绝不能复用 max_pages_per_run：后者的语义是
 # 「单轮同步的作品分页上限」，生产配成 2 会把关注候选集砍到 60 人，关注数一超过 60，
@@ -94,7 +99,7 @@ NO_NOVELS_RECHECK_DAYS = 30
 
 # 抓取失败退避：连续失败几次进入冷却、冷却多少天。降频而非永久跳过：
 # error_page 多为瞬时风控（生产实测跨日零重叠、隔日自愈），失败章节在窗口
-# 过后照常重试。计数与窗口存在 novels.fetch_fail_count / fetch_fail_until。
+# 过后照常重试。计数与窗口存在 novel_fetch_attempts，尚未归档的作品也会退避。
 NOVEL_FETCH_FAIL_STREAK = 3
 NOVEL_FETCH_COOLDOWN_DAYS = 3
 
@@ -107,13 +112,12 @@ KNOWN_DELETED_RECHECK_DAYS = 7
 def _recently_confirmed_deleted_novel_ids(db: Any, days: int = KNOWN_DELETED_RECHECK_DAYS) -> set[int]:
     """status='deleted' 且最近 ``days`` 天内复查过的小说 ID：本轮不必再发请求。
 
-    last_checked_at 由 novel_status 写（与 SQLite CURRENT_TIMESTAMP 同格式的 UTC 文本），
-    从未检查过的（NULL）不在其中。查询失败返回空集，即退回旧行为（全部重查）。
+    以最后一次确定结果为准。旧数据回退到 last_checked_at，失败的请求不刷新冷却时间。
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         rows = db.conn.execute(
-            "SELECT novel_id FROM novels WHERE status = 'deleted' AND last_checked_at >= ?",
+            "SELECT novel_id FROM novels WHERE status = 'deleted' AND datetime(coalesce(last_confirmed_at,last_checked_at)) >= datetime(?)",
             (cutoff,),
         ).fetchall()
     except InterruptedError:
@@ -313,6 +317,7 @@ class BookmarkNovelSyncService:
         self.stop_requested = stop_requested
         # Phase 3.4: 统一限速器
         self.rate_limiter = RateLimiter(default_delay=self.settings.sync.delay_seconds_between_pages)
+        self.watchlist_limiter = RateLimiter(default_delay=min(3.0, self.settings.sync.delay_seconds_between_pages))
 
         # 动态包装API核心方法,自动处理429和网络错误重试。
         # 补丁幂等：service 与状态检查任务共用同一 api 实例时不会叠加包装；
@@ -336,7 +341,8 @@ class BookmarkNovelSyncService:
         processed_items = 0
         synced_items = 0  # 实际同步的数量（不包括跳过的）
 
-        for restrict in restricts:
+        def scan_scope(restrict):
+            nonlocal processed_items, synced_items
             logger.info("Syncing bookmarked novels for restrict=%s", restrict)
             if progress_callback:
                 progress_callback("page", {"page": 1, "restrict": restrict})
@@ -347,6 +353,7 @@ class BookmarkNovelSyncService:
             reached_max_items = False
 
             page_count = 0
+            cleanup = getattr(self.db, 'cleanup_stale_pending', None)
             safety_limit = max_pages or 100  # 防止无限翻页
             from .sync.rescan import BookmarkSweep
             sweep = BookmarkSweep(self.db, user_id, restrict,
@@ -392,12 +399,18 @@ class BookmarkNovelSyncService:
                 except ValueError:
                     stats.update(incomplete=True, aborted_reason="invalid_bookmark_page")
                     break
+                page_ids = {int(item.id) for item in novels}
+                if page_ids and callable(cleanup):
+                    cleaned = cleanup(page_ids, 'novel', source_key=str(user_id))
+                    if cleaned:
+                        stats['cleaned'] = stats.get('cleaned', 0) + cleaned
                 page_ok = True
-                page_unchanged=bool(novels)
+                page_unchanged = bool(novels)
+                page_all_new = bool(novels)
                 archive_page = None
                 if isinstance(self.db, Database) and isinstance(self.storage, FileStorage):
                     from .sync.archive_page import load_archive_page
-                    archive_page = load_archive_page(self.db, [int(item.id) for item in novels])
+                    archive_page = load_archive_page(self.db, page_ids, bookmark_owner=str(user_id))
                 for novel in novels:
                     if self.stop_requested and self.stop_requested():
                         raise InterruptedError("Task stopped by user")
@@ -422,11 +435,13 @@ class BookmarkNovelSyncService:
                                                               download_assets, write_markdown, write_raw_text)
                     else:
                         should_skip = self._archive_complete_on_disk(novel_id, download_assets, write_markdown, write_raw_text)
-                    refresh_requested = should_skip and sweep.needs_refresh(novel_id)
+                    if should_skip or previous:
+                        page_all_new = False
+                    refresh_requested = should_skip and sweep.needs_refresh(novel_id, previous)
                     if refresh_requested:
                         should_skip = False
                     if not should_skip:
-                        page_unchanged=False
+                        page_unchanged = False
                     # 预算只拦「要发详情请求」的条目，而且在真碰到这样一条时才判定触顶：
                     # 预算用完时后面若全是已归档的，本轮其实已经取完，不能误报截断。
                     if not should_skip and max_items is not None and synced_items >= max_items:
@@ -454,7 +469,8 @@ class BookmarkNovelSyncService:
 
                     if should_skip:
                         # 已存在，跳过
-                        self.db.upsert_source(SourceRecord(novel_id=novel_id, source_type=f"bookmark_{restrict}", source_key=str(user_id)))
+                        if not previous or needs_move or not previous['bookmark_recorded']:
+                            self.db.upsert_source(SourceRecord(novel_id, f"bookmark_{restrict}", str(user_id)))
                         self.db.touch_novel(novel_id)
                         counters = {"skipped": 1, "bookmarks": 0, "views": 0, "assets_downloaded": 0}
                         # 已归档判定是纯本地点查，没有发请求，不等 delay_seconds_between_skips
@@ -480,7 +496,10 @@ class BookmarkNovelSyncService:
 
                     _merge_stats(stats, counters)
                     if counters.get("failed", 0):
-                        page_ok = False
+                        if counters.get("failed_cooldown"):
+                            sweep.defer_page()
+                        else:
+                            page_ok = False
                         stats["incomplete"] = True
                         stats.setdefault("aborted_reason", "novel_sync_errors")
 
@@ -509,17 +528,21 @@ class BookmarkNovelSyncService:
                         if progress_callback:
                             progress_callback("rate_limit", {"seconds": item_delay})
                         _sleep_with_progress_cancel(item_delay, progress_callback)
+                    if not should_skip and not counters.get("failed_cooldown"):
+                        yield
 
                 # 达到 max_items 限制，停止翻页
                 if reached_max_items:
                     break
 
                 next_query = following_query
-                if next_query and sweep.can_stop_incremental(page_count,page_unchanged=page_unchanged and page_ok):
-                    stats['incremental_stop']=True
+                if next_query and sweep.can_stop_incremental(page_count, page_unchanged=page_unchanged and page_ok):
+                    stats["incremental_stop"] = True
                     break
-                next_query = sweep.next_query(next_query, page_count, page_ok=page_ok)
-                if next_query and page_delay > 0:
+                next_query = sweep.next_query(next_query, page_count, page_ok=page_ok, page_all_new=page_all_new)
+                if next_query and page_count < safety_limit:
+                    yield
+                if next_query and page_count < safety_limit and page_delay > 0:
                     if progress_callback:
                         progress_callback("rate_limit", {"seconds": page_delay})
                     _sleep_with_progress_cancel(page_delay, progress_callback)
@@ -528,6 +551,25 @@ class BookmarkNovelSyncService:
             self.db.update_watermark(f"bookmark_{restrict}", {
                 "last_sync_time": datetime.now(timezone.utc).isoformat(),
             })
+
+        scopes = list(dict.fromkeys(restricts))
+        if len(scopes) > 1 and max_items == 1:
+            key = f"bookmark_next_scope:{user_id}"
+            start = (self.db.get_watermark(key) or {}).get("scope")
+            if start in scopes:
+                pivot = scopes.index(start)
+                scopes = scopes[pivot:] + scopes[:pivot]
+            self.db.update_watermark(key, {"scope": scopes[1]})
+        scans = deque(scan_scope(scope) for scope in scopes)
+        while scans:
+            scan = scans.popleft()
+            try:
+                next(scan)
+            except StopIteration:
+                if stats.get("aborted_reason") in ("auth_failed", "rate_limited"):
+                    break
+            else:
+                scans.append(scan)
 
         return stats
 
@@ -541,7 +583,7 @@ class BookmarkNovelSyncService:
         if not current_user_id:
             raise RuntimeError("PIXIV_USER_ID is required to fetch following list")
 
-        users, incomplete, failed = self._collect_following_users(
+        users, incomplete, failure = self._collect_following_users(
             current_user_id, FOLLOWING_LIST_MAX_PAGES, page_delay, progress_callback, restrict
         )
         for user in users:
@@ -553,8 +595,8 @@ class BookmarkNovelSyncService:
             stats["following_users_scanned"] += 1
             if progress_callback:
                 progress_callback("user_synced", {"user_id": author_id, "name": name, "total": stats["users"]})
-        if failed:
-            stats.update(failed=1, incomplete=True, aborted_reason="fetch_failed")
+        if failure:
+            stats.update(failed=1, incomplete=True, aborted_reason=failure)
         elif incomplete:
             stats.update(truncated=True, incomplete=True)
         else:
@@ -570,18 +612,17 @@ class BookmarkNovelSyncService:
         page_delay: float,
         progress_callback: Any = None,
         restrict: str = "public",
-    ) -> tuple[list[Any], bool, bool]:
+    ) -> tuple[list[Any], bool, str | None]:
         """整页取回关注列表（只收集用户对象，不同步任何作品）。
 
-        返回 (去重后的 user 列表, 是否不完整, 是否拉取失败)。翻页触顶或接口报错
-        都会把第二个返回值置 True，第三个值区分上游错误与安全页数上限。
+        返回已验证的用户列表、是否不完整、失败原因。翻页触顶没有上游失败原因。
         """
         collected: list[Any] = []
         seen_ids: set[int] = set()
         next_query: dict[str, Any] | None = {"user_id": current_user_id, "restrict": restrict}
         page_count = 0
         incomplete = False
-        fetch_failed = False
+        failure = None
 
         while next_query:
             if self.stop_requested is not None and self.stop_requested():
@@ -600,7 +641,7 @@ class BookmarkNovelSyncService:
             except Exception as e:
                 logger.error("API call user_following failed: %s", e)
                 incomplete = True
-                fetch_failed = True
+                failure = _list_failure(e)
                 break
             page_count += 1
             if progress_callback:
@@ -610,7 +651,7 @@ class BookmarkNovelSyncService:
                 # 错误页与接口异常同等对待：列表不完整，调用方需标记未取完
                 logger.error("user_following 返回错误页，按失败处理: %s", following_result)
                 incomplete = True
-                fetch_failed = True
+                failure = _list_failure(following_result)
                 break
 
             try:
@@ -620,7 +661,7 @@ class BookmarkNovelSyncService:
                     raise ValueError("关注名单分页重复")
                 following_query = next_user_page_query(self.api, next_url, next_query)
             except ValueError:
-                return collected, True, True
+                return collected, True, "fetch_failed"
             for user_preview, author_id in zip(previews, identifiers):
                 user = as_object(field(user_preview, "user", user_preview))
                 seen_ids.add(author_id)
@@ -633,7 +674,7 @@ class BookmarkNovelSyncService:
 
         if self.stop_requested is not None and self.stop_requested():
             raise InterruptedError("Task stopped by user")
-        return collected, incomplete, fetch_failed
+        return collected, incomplete, failure
 
     def sync_following_lists(self, progress_callback: Any = None) -> dict[str, Any]:
         stats = {"users": 0, "following_users_scanned": 0}
@@ -643,7 +684,9 @@ class BookmarkNovelSyncService:
                 stats[metric] += part[metric]
             stats[f"{restrict}_users"] = part["users"]
             if part.get("incomplete"):
-                stats.update(incomplete=True, failed=part.get("failed", 0), aborted_reason="following_snapshot_unavailable")
+                reason = part.get("aborted_reason")
+                stats.update(incomplete=True, failed=part.get("failed", 0),
+                             aborted_reason=reason if reason in ("auth_failed", "rate_limited") else "following_snapshot_unavailable")
                 break
         return stats
 
@@ -727,471 +770,19 @@ class BookmarkNovelSyncService:
 
         return sorted(users, key=_rotation_key)
 
-    def sync_following_novels(self, download_assets: bool = True, write_markdown: bool = True, write_raw_text: bool = True, progress_callback: Any = None, users_limit: int = 0) -> dict[str, int]:
-        stats = _empty_stats()
-        max_items = self.settings.sync.max_items_per_run
-        max_pages = self.settings.sync.max_pages_per_run
-        # 单作者配额是本轮预算的主闸门；整轮硬顶只兜异常。旧代码只有 max_items_per_run
-        # 一道闸门且只在切换作者之前检查，第一个高产作者就把整轮预算吃光。
-        author_quota = _resolve_following_author_quota(self.settings)
-        run_hard_cap = _resolve_following_run_cap(self.settings, users_limit)
-        item_delay = self.settings.sync.delay_seconds_between_items
-        page_delay = self.settings.sync.delay_seconds_between_pages
-        users_processed = 0  # 已处理的用户数
-        synced_items = 0  # 实际同步的数量（不包括跳过的）
+    def sync_following_novels(self, download_assets: bool = True, write_markdown: bool = True,
+                              write_raw_text: bool = True, progress_callback: Any = None,
+                              users_limit: int = 0) -> dict[str, Any]:
+        from .sync.following_rotation import FollowingRotation
 
-        logger.info("Syncing novels from followed users (users_limit=%d)", users_limit)
-        current_user_id = self.settings.pixiv.user_id
-        if not current_user_id:
-            raise RuntimeError("PIXIV_USER_ID is required to fetch following list")
+        return FollowingRotation(
+            self, download_assets, write_markdown, write_raw_text, progress_callback, users_limit,
+        ).run()
 
-        # 读取水位线：
-        # - user_max_ids：每个用户上次见到的最新 novel_id，仅用于观测，不作为硬停止条件；
-        # - user_last_synced：每个用户上次被本任务扫描的时间，用于 users_limit 轮转。
-        #   旧版本水位线没有这个键，缺失时按"从未同步"处理，绝不能崩。
-        watermark = self.db.get_watermark("following_novels")
-        if not isinstance(watermark, dict):
-            watermark = {}
-        raw_max_ids = watermark.get("user_max_ids")
-        user_watermarks: dict[str, int] = raw_max_ids if isinstance(raw_max_ids, dict) else {}
-        raw_last_synced = watermark.get("user_last_synced")
-        user_last_synced: dict[str, str] = (
-            {str(uid): str(ts) for uid, ts in raw_last_synced.items()}
-            if isinstance(raw_last_synced, dict)
-            else {}
-        )
-        raw_fail_streak = watermark.get("user_fail_streak")
-        user_fail_streak: dict[str, int] = {}
-        if isinstance(raw_fail_streak, dict):
-            for uid, count in raw_fail_streak.items():
-                try:
-                    user_fail_streak[str(uid)] = int(count)
-                except (TypeError, ValueError):
-                    continue
-        current_user_max_ids: dict[str, int] = {}
-        current_user_last_synced: dict[str, str] = {}
-        current_fail_streak: dict[str, int] = {}
-        existing_streak_limit = 30
-
-        def _save_watermark():
-            # 即使本轮一本小说都没抓到（全跳过/作者没有作品），也必须落盘轮转时间，
-            # 否则下一轮又会挑中同一批作者。
-            if not current_user_max_ids and not current_user_last_synced and not current_fail_streak:
-                return
-            merged = dict(user_watermarks)
-            for uid, new_max in current_user_max_ids.items():
-                old_max = merged.get(uid, 0)
-                if new_max > old_max:
-                    merged[uid] = new_max
-            merged_last_synced = dict(user_last_synced)
-            merged_last_synced.update(current_user_last_synced)
-            merged_fail_streak = dict(user_fail_streak)
-            merged_fail_streak.update(current_fail_streak)
-            self.db.update_watermark("following_novels", {
-                "last_sync_time": datetime.now(timezone.utc).isoformat(),
-                "user_max_ids": merged,
-                "user_last_synced": merged_last_synced,
-                # 成功即清零的计数不必留着
-                "user_fail_streak": {uid: n for uid, n in merged_fail_streak.items() if n > 0},
-            })
-
-        safety_limit = max_pages or 100  # 单作者作品列表的翻页上限兜底，防止自引用 next_url 死循环
-        # 关注列表枚举必须与作品分页上限解耦：max_pages_per_run=2 时候选集会被砍到 60 人
-        following_list_page_limit = FOLLOWING_LIST_MAX_PAGES
-        user_progress_total = users_limit or 0
-
-        def _scan_author(user: Any) -> bool | None:
-            """同步单个关注作者的作品列表（结果原地累加进 stats）。
-
-            返回 True 表示扫描自然结束（含配额、翻页上限、连续已存在早停），False 表示
-            作品列表拉取失败，None 表示没有作者 ID、什么也没做。让位与取消直接抛
-            InterruptedError。轮转时间戳由 _sync_author 按返回值决定写不写。
-            """
-            nonlocal users_processed, synced_items
-
-            author_id = getattr(user, "id", None)
-            if author_id is None:
-                return
-            author_id = int(author_id)
-            author_name = getattr(user, "name", str(author_id))
-            stats["following_users_scanned"] = stats.get("following_users_scanned", 0) + 1
-            users_processed += 1
-            author_fetch_failed = False
-
-            logger.info("Syncing followed user novels for user_id=%s name=%s", author_id, author_name)
-
-            if progress_callback:
-                progress_callback("user_start", {
-                    "current": users_processed,
-                    "total": user_progress_total,
-                    "author": author_name,
-                    "author_id": author_id,
-                    "phase": "同步用户小说",
-                })
-
-            next_novel_query: dict[str, Any] | None = {"user_id": author_id}
-            author_page_count = 0
-            author_synced = 0  # 本作者本轮实际同步数（跳过不计）
-            existing_streak = 0
-            stop_author_scan = False
-            while next_novel_query:
-                # 单作者作品列表同样受翻页上限兜底约束
-                if author_page_count >= safety_limit:
-                    logger.warning(
-                        "Reached page safety limit=%s for user %s novels, stopping pagination",
-                        safety_limit,
-                        author_id,
-                    )
-                    stats["truncated"] = True
-                    stats["incomplete"] = True
-                    break
-                try:
-                    novels_result = self.api.user_novels(**next_novel_query)
-                except InterruptedError:
-                    raise
-                except Exception as e:
-                    logger.error("API call user_novels for user %s failed: %s", author_id, e)
-                    stats["failed"] = int(stats.get("failed") or 0) + 1
-                    stats["incomplete"] = True
-                    stats["aborted_reason"] = "fetch_failed"
-                    author_fetch_failed = True
-                    break
-                author_page_count += 1
-                if response_is_pixiv_error_page(novels_result):
-                    # 与上面的异常分支同一处理：错误页不能当成「这位作者没有更多作品」，
-                    # 否则作者照常记为已扫、推后一整圈，任务日志还是绿色（A14-01 漏网点）
-                    logger.error("user_novels for user %s 返回错误页，按失败处理: %s", author_id, novels_result)
-                    stats["failed"] = int(stats.get("failed") or 0) + 1
-                    stats["incomplete"] = True
-                    stats["aborted_reason"] = "fetch_failed"
-                    author_fetch_failed = True
-                    break
-                novels = getattr(novels_result, "novels", []) or []
-
-                for novel in novels:
-                    novel_id = int(novel.id)
-                    # 跟踪该用户本轮最大 novel_id
-                    prev_max = current_user_max_ids.get(str(author_id), 0)
-                    if novel_id > prev_max:
-                        current_user_max_ids[str(author_id)] = novel_id
-
-                    title = getattr(novel, "title", f"novel_{novel_id}")
-
-                    if progress_callback:
-                        progress_callback("novel_start", {
-                            "novel_id": novel_id,
-                            "title": title,
-                            "author": author_name,
-                            "phase": "同步用户小说",
-                        })
-
-                    # 已在本地完成归档的直接跳过；existing_streak 的早停判定
-                    # 同样以归档完整度为准（原来是预检查表，但其结果从未被消费）。
-                    should_skip = self._archive_complete_on_disk(novel_id, download_assets, write_markdown, write_raw_text)
-
-                    if should_skip:
-                        # 已存在，跳过
-                        counters = {"skipped": 1, "bookmarks": 0, "views": 0, "assets_downloaded": 0}
-                        existing_streak += 1
-                        if author_page_count > 1 and existing_streak >= existing_streak_limit:
-                            logger.info(
-                                "Stopping user %s scan after %d consecutive existing novels",
-                                author_id,
-                                existing_streak,
-                            )
-                            stop_author_scan = True
-                        # 同收藏同步：本地跳过不发请求，不等 delay_seconds_between_skips（P20）
-                    else:
-                        existing_streak = 0
-                        try:
-                            counters = self._sync_novel(
-                                novel,
-                                # 作品自身的 restrict 是作者设的可见性（0/1/2），不是收藏列表；
-                                # 传 None 沿用已归档的 restrict，新作品落 public（S10）
-                                None,
-                                download_assets,
-                                write_markdown,
-                                write_raw_text,
-                                source_type="following_user_scan",
-                                source_key=str(author_id),
-                            )
-                        except SyncAccountError as exc:
-                            stats["incomplete"] = True
-                            stats["aborted_reason"] = exc.code
-                            logger.warning("关注扫描中止：%s", exc.message)
-                            raise
-
-                    _merge_stats(stats, counters)
-                    if counters.get("failed", 0):
-                        stats["incomplete"] = True
-                        stats.setdefault("aborted_reason", "novel_sync_errors")
-
-                    # 只有实际同步（非跳过）才计入 synced_items
-                    if counters.get("novels", 0) > 0:
-                        synced_items += 1
-                        author_synced += 1
-                        # 撞到每作者配额就收手，把剩下的预算让给下一个作者。绝不能像
-                        # 旧代码那样结束整轮，否则一个高产作者会让队尾的作者永远饿死。
-                        if author_quota is not None and author_synced >= author_quota:
-                            logger.info(
-                                "Author %s reached per-author quota=%d, moving to next author",
-                                author_id,
-                                author_quota,
-                            )
-                            stats["author_quota_hit"] = stats.get("author_quota_hit", 0) + 1
-                            stats["incomplete"] = True
-                            # 触到每作者配额是**设计行为**（配额存在的意义就是换下一个作者），
-                            # 不是出错。标上 rotation_pending，任务日志才不会把每一轮都
-                            # 显示成黄色「部分完成」——见 webapp.py:_task_log_status_for_stats。
-                            stats["rotation_pending"] = True
-                            stop_author_scan = True
-
-                    if progress_callback:
-                        progress_callback("novel_done", {
-                            "novel_id": novel_id,
-                            "title": title,
-                            "bookmarks": counters.get("bookmarks", 0),
-                            "views": counters.get("views", 0),
-                            "assets": counters.get("assets_downloaded", 0),
-                            "failed": counters.get("failed", 0),
-                            "skipped": counters.get("skipped", 0),
-                        })
-
-                    # 凡是走了 _sync_novel 的都间隔：内容未变、只补资源（磁盘缺封面，S9）
-                    # 的访问不计配额，不间隔的话同一作者的一整页会连发请求。
-                    if not should_skip and item_delay > 0:
-                        if progress_callback:
-                            progress_callback("rate_limit", {"seconds": item_delay})
-                        _sleep_with_progress_cancel(item_delay, progress_callback)
-
-                    # 命中"连续已存在"阈值后必须立刻退出本页循环。只置标记不 break
-                    # 会让本页剩余条目继续跑，并且每条都重复打印上面那句停止日志
-                    # （生产日志里同一用户从 48 一路打到 60 才真正退出）。
-                    if stop_author_scan:
-                        break
-
-                if stop_author_scan:
-                    break
-
-                next_novel_query = self.api.parse_qs(getattr(novels_result, "next_url", None))
-                if next_novel_query and page_delay > 0:
-                    if progress_callback:
-                        progress_callback("rate_limit", {"seconds": page_delay})
-                    _sleep_with_progress_cancel(page_delay, progress_callback)
-
-            return not author_fetch_failed
-
-        def _record_author_outcome(author_key: str, scanned_at: str, finished: bool) -> None:
-            if finished:
-                current_user_last_synced[author_key] = scanned_at
-                if user_fail_streak.get(author_key) or current_fail_streak.get(author_key):
-                    current_fail_streak[author_key] = 0
-                return
-            streak = int(current_fail_streak.get(author_key, user_fail_streak.get(author_key, 0))) + 1
-            current_fail_streak[author_key] = streak
-            if streak >= FOLLOWING_AUTHOR_MAX_FAIL_STREAK:
-                logger.warning(
-                    "关注作者 %s 连续 %d 次拉取作品列表失败，照常推到轮转队尾", author_key, streak
-                )
-                current_user_last_synced[author_key] = scanned_at
-
-        def _sync_author(user: Any) -> None:
-            """扫描一个作者，并按结果决定是否写 user_last_synced。
-
-            以前在扫描开始时就写：被让位、取消或出错的作者都算扫过，推后整圈（约 12.8 天），
-            正是 S1 的放大器。现在只在自然结束时写；拉取失败记一次失败，连续
-            FOLLOWING_AUTHOR_MAX_FAIL_STREAK 次照常写；让位/取消（InterruptedError）不写也不计数。
-            时间戳仍取扫描开始时刻，与旧语义一致。
-            """
-            author_id = getattr(user, "id", None)
-            if author_id is None:
-                return
-            author_key = str(int(author_id))
-            scanned_at = datetime.now(timezone.utc).isoformat()
-            try:
-                finished = _scan_author(user)
-            except InterruptedError:
-                raise
-            except SyncAccountError:
-                # token 过期不是该作者的问题：不计失败连败，直接交上层中止本轮。
-                raise
-            except Exception:
-                _record_author_outcome(author_key, scanned_at, finished=False)
-                raise
-            if finished is None:
-                return
-            _record_author_outcome(author_key, scanned_at, finished=bool(finished))
-
-        if users_limit > 0:
-            # 限量模式：先取回完整关注列表，再按"最久未同步优先"挑本轮要跑的作者。
-            # 直接顺着 user_following 的顺序取前 N 个，会让后面的作者永远轮不到
-            # （生产上关注 53 人、users_limit=5，连续 9 轮都只同步了最前面 5 个）。
-            candidates = read_following_snapshot(self.db, current_user_id)
-            list_incomplete = list_fetch_failed = False
-            stats["following_snapshot_used"] = candidates is not None
-            if candidates is None:
-                candidates, list_incomplete, list_fetch_failed = self._collect_following_users(
-                    current_user_id, following_list_page_limit, page_delay, progress_callback
-                )
-                if not list_incomplete:
-                    save_following_snapshot(self.db, current_user_id, candidates)
-            if list_fetch_failed:
-                stats["failed"] = int(stats.get("failed") or 0) + 1
-                stats["incomplete"] = True
-                stats["aborted_reason"] = "fetch_failed"
-            elif list_incomplete:
-                stats["truncated"] = True
-                stats["incomplete"] = True
-
-            empty_author_ids = self.db.get_authors_without_novels()
-            selected = self._order_following_users_for_rotation(
-                candidates, user_last_synced, empty_author_ids
-            )[:users_limit]
-            user_progress_total = len(selected)
-            stats["users_total"] = len(candidates)
-            # 观测降频效果：本轮候选里有多少个作者因为「已知无小说且在复查窗口内」被压到队尾
-            stats["rotation_deprioritized"] = sum(
-                1
-                for user in candidates
-                if getattr(user, "id", None) is not None
-                and int(user.id) in empty_author_ids
-                and _iso_age_days(user_last_synced.get(str(int(user.id))))
-                < NO_NOVELS_RECHECK_DAYS
-            )
-
-            try:
-                for user in selected:
-                    # 本轮的结束判据是「跑满 users_limit 个作者」，硬顶只在异常时兜底。
-                    if run_hard_cap is not None and synced_items >= run_hard_cap:
-                        logger.warning(
-                            "Reached run hard cap=%s (synced), stopping sync", run_hard_cap
-                        )
-                        # 这条和下面的轮转不一样：走到硬顶说明 users_limit 那层判据没拦住，
-                        # 属于异常截断，必须留在黄色的 partial 里，别被 rotation_pending 转绿。
-                        stats["truncated"] = True
-                        stats["incomplete"] = True
-                        break
-                    try:
-                        _sync_author(user)
-                    except SyncAccountError as exc:
-                        stats.update(incomplete=True, aborted_reason=exc.code)
-                        break
-            finally:
-                # 取消/异常也必须把已扫作者的水位落盘，否则下轮又从同一批开始。
-                _save_watermark()
-
-            remaining = max(len(candidates) - users_processed, 0)
-            stats["users_remaining"] = remaining
-            # 全圈进度。users_remaining 是「本轮没轮到的候选数」，等于
-            # len(candidates) - users_limit，每轮恒定（生产上永远是 251），当进度看
-            # 完全无意义。真正会动的是这两个：从未扫描数单调递减到 0，扫描年龄在全圈
-            # 跑通之后稳定在一个周期附近。
-            seen_at = dict(user_last_synced)
-            seen_at.update(current_user_last_synced)
-            never_synced = 0
-            oldest_age: float | None = None
-            for user in candidates:
-                author_id = getattr(user, "id", None)
-                if author_id is None:
-                    continue
-                timestamp = seen_at.get(str(int(author_id)))
-                if not timestamp:
-                    never_synced += 1
-                    continue
-                age = _iso_age_days(timestamp)
-                if age != float("inf") and (oldest_age is None or age > oldest_age):
-                    oldest_age = age
-            stats["rotation_never_synced"] = never_synced
-            if oldest_age is not None:
-                stats["rotation_oldest_age_days"] = round(oldest_age, 1)
-            if remaining:
-                # 本轮只覆盖了部分关注作者：剩下的会在后续轮次按最久未同步优先补上，
-                # 但必须让调用方看出这轮不是全量。
-                stats["incomplete"] = True
-                # 按 user_last_synced 轮转是**设计行为**：256 个作者 ÷ 每轮 users_limit 个
-                # 本来就跑不完，全圈约 12.8 天。没有这个标记，任务日志里最大的那个任务
-                # 会永远显示「部分完成」，真正的截断/熔断反而被淹没。
-                stats["rotation_pending"] = True
-            logger.info(
-                "Following rotation: synced %d/%d users this run (users_limit=%d), "
-                "%d never synced, oldest %s days, %d deprioritized",
-                users_processed,
-                len(candidates),
-                users_limit,
-                never_synced,
-                "n/a" if oldest_age is None else round(oldest_age, 1),
-                stats.get("rotation_deprioritized", 0),
-            )
-        else:
-            # 不限量：保持原有的"边翻页边同步"行为
-            next_following_query: dict[str, Any] | None = {"user_id": current_user_id, "restrict": "public"}
-            following_page_count = 0
-            while next_following_query:
-                # 检查是否达到关注列表翻页上限（自引用 next_url 兜底）
-                if following_page_count >= following_list_page_limit:
-                    logger.warning(
-                        "Reached page safety limit=%s for following list, stopping pagination",
-                        following_list_page_limit,
-                    )
-                    stats["truncated"] = True
-                    stats["incomplete"] = True
-                    _save_watermark()
-                    return stats
-                try:
-                    following_result = self.api.user_following(**next_following_query)
-                except InterruptedError:
-                    raise
-                except Exception as e:
-                    logger.error("API call user_following failed: %s", e)
-                    stats["failed"] = int(stats.get("failed") or 0) + 1
-                    stats["incomplete"] = True
-                    stats["aborted_reason"] = "fetch_failed"
-                    _save_watermark()
-                    return stats
-                following_page_count += 1
-                if progress_callback:
-                    progress_callback("page", {"page": following_page_count})
-                if response_is_pixiv_error_page(following_result):
-                    logger.error("user_following 返回错误页，按失败处理: %s", following_result)
-                    stats["failed"] = int(stats.get("failed") or 0) + 1
-                    stats["incomplete"] = True
-                    stats["aborted_reason"] = "fetch_failed"
-                    _save_watermark()
-                    return stats
-                users = getattr(following_result, "user_previews", []) or []
-
-                for user_preview in users:
-                    # 不限量模式没有 users_limit 可推导硬顶，沿用 max_items_per_run 作为
-                    # 整轮闸门（每作者配额在 _sync_author 内部同样生效）。
-                    if max_items is not None and synced_items >= max_items:
-                        logger.info("Reached max_items_per_run=%s (synced), stopping sync", max_items)
-                        stats["truncated"] = True
-                        stats["incomplete"] = True
-                        _save_watermark()
-                        return stats
-                    try:
-                        _sync_author(getattr(user_preview, "user", user_preview))
-                    except SyncAccountError as exc:
-                        stats.update(incomplete=True, aborted_reason=exc.code)
-                        _save_watermark()
-                        return stats
-
-                next_following_query = self.api.parse_qs(getattr(following_result, "next_url", None))
-                if next_following_query and page_delay > 0:
-                    if progress_callback:
-                        progress_callback("rate_limit", {"seconds": page_delay})
-                    _sleep_with_progress_cancel(page_delay, progress_callback)
-
-        # 更新水位线
-        _save_watermark()
-        logger.info("Updated following_novels watermark: %d users tracked", len(current_user_max_ids))
-
-        return stats
-
-    def sync_subscribed_series(self, progress_callback: Any = None, limit: int = 0) -> dict[str, int]:
+    def sync_subscribed_series(self, progress_callback: Any = None, limit: int = 0, *, force_recheck: bool = False) -> dict[str, Any]:
         from .sync.subscribed_series import sync_subscribed_series
 
-        return sync_subscribed_series(self, progress_callback, limit)
+        return sync_subscribed_series(self, progress_callback, limit, force_recheck=force_recheck)
 
     # ── 取消收藏/追更检测 ──────────────────────────────────────
 
@@ -1199,7 +790,10 @@ class BookmarkNovelSyncService:
                       progress_callback: Any = None) -> dict[str, Any]:
         """统一入口：检测取消收藏 + 取消追更"""
         bookmark_stats = self.detect_unbookmarked_novels(user_id, restricts, progress_callback)
-        series_stats = self.detect_unfollowed_series(progress_callback)
+        if bookmark_stats.get('aborted_reason') in ('auth_failed', 'rate_limited'):
+            series_stats = {'skipped_reason': bookmark_stats['aborted_reason']}
+        else:
+            series_stats = self.detect_unfollowed_series(progress_callback)
         return {
             "bookmark": bookmark_stats,
             "series": series_stats,
@@ -1267,6 +861,41 @@ class BookmarkNovelSyncService:
         else:
             logger.warning("未找到 .env 文件，无法保存 Web Cookie")
 
+    def _check_removal_candidate(self, fetch, identity, field_name, stats, progress_callback):
+        from .web.utils import _classify_pixiv_response
+
+        self._check_cancel(progress_callback)
+        try:
+            response = fetch(identity)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            response = exc
+        if response_is_auth_failed(response) or response_is_rate_limited(response):
+            reason = 'auth_failed' if response_is_auth_failed(response) else 'rate_limited'
+            stats.update(incomplete=True, aborted_reason=reason, failed=stats.get('failed', 0) + 1)
+            return 'stop'
+        verdict, detail = _classify_pixiv_response(response, (field_name,))
+        _sleep_with_progress_cancel(self.settings.sync.delay_seconds_between_skips, progress_callback)
+        if verdict == 'missing':
+            stats['skipped_deleted'] += 1
+            return 'skip'
+        fields = ('id', 'series_id') if field_name == 'novel_series_detail' else ('id',)
+        try:
+            detail_ids = {positive_pixiv_id(value) for key in fields if (value := field(detail, key)) is not None}
+        except ValueError:
+            detail_ids = set()
+        bookmarked = field(detail, 'is_bookmarked', False) if field_name == 'novel' else False
+        if (verdict != 'ok' or response_is_pixiv_error_page(response) or detail_ids != {identity}
+                or not isinstance(bookmarked, bool)):
+            stats.update(incomplete=True, aborted_reason='auth_failed' if verdict == 'auth_failed' else 'detail_unavailable',
+                         failed=stats.get('failed', 0) + 1)
+            return 'stop' if verdict == 'auth_failed' else 'skip'
+        if bookmarked:
+            stats['skipped_bookmarked'] = stats.get('skipped_bookmarked', 0) + 1
+            return 'skip'
+        return 'ok'
+
     def detect_unbookmarked_novels(self, user_id: int, restricts: Iterable[str],
                                     progress_callback: Any = None) -> dict[str, int]:
         """检测用户取消收藏的小说。
@@ -1295,15 +924,23 @@ class BookmarkNovelSyncService:
             stats["incomplete"] = True
             stats["aborted_reason"] = "fetch_failed"
             return stats
+        except SyncAccountError as exc:
+            stats.update(incomplete=True, aborted_reason=exc.code)
+            return stats
         except Exception as exc:
+            if response_is_auth_failed(exc) or response_is_rate_limited(exc):
+                stats.update(incomplete=True, aborted_reason='auth_failed' if response_is_auth_failed(exc) else 'rate_limited')
+                return stats
             logger.error("Failed to fetch remote bookmark ids; abort detection to avoid false-positive deletions: %s", exc)
             raise
 
         # 完整性 sanity check：如果远端结果异常少，宁可拒绝继续
-        local_count = self.db.conn.execute(
-            f"SELECT COUNT(DISTINCT novel_id) FROM sources WHERE source_type IN ({source_placeholders})",
-            source_types,
-        ).fetchone()[0]
+        owner_key = str(user_id)
+        local_ids = {row[0] for row in self.db.conn.execute(
+            f"SELECT DISTINCT novel_id FROM sources WHERE source_key=? AND source_type IN ({source_placeholders})",
+            (owner_key, *source_types),
+        )}
+        local_count = len(local_ids)
 
         # 3.2误删防护:远端/本地数量骤降比例阈值
         if local_count > 20:  # 本地有足够样本才检测
@@ -1319,25 +956,19 @@ class BookmarkNovelSyncService:
             )
 
         # 2. 清除已重新收藏的 pending 记录
-        cleaned = self.db.cleanup_stale_pending(remote_ids, "novel")
+        cleaned = self.db.cleanup_stale_pending(
+            remote_ids, "novel", source_key=owner_key,
+            source_types=("bookmark_public", "bookmark_private"),
+        )
         stats["cleaned"] = cleaned
         if cleaned:
             logger.info("Cleaned %d stale pending records (re-bookmarked)", cleaned)
 
-        # 3. 获取本地收藏 ID 集合
-        local_rows = self.db.conn.execute(
-            f"SELECT DISTINCT novel_id FROM sources WHERE source_type IN ({source_placeholders})",
-            source_types,
-        ).fetchall()
-        local_ids = {row[0] for row in local_rows}
-
-        # 4. 获取已有 pending 记录
         existing_rows = self.db.conn.execute(
-            "SELECT item_id FROM pending_deletions WHERE item_type = 'novel' AND status = 'pending'"
+            "SELECT item_id FROM pending_deletions WHERE item_type = 'novel' AND (status = 'pending' OR keep_local=1)"
         ).fetchall()
         existing_ids = {row[0] for row in existing_rows}
 
-        # 5. 计算差集
         candidates = local_ids - remote_ids - existing_ids
         # 已确认 deleted、近期复查过的候选不再逐本 novel_detail：结论早已一致，以前每轮都
         # 重查、失败分支还不间隔（P21）。novel_status 每 KNOWN_DELETED_RECHECK_DAYS 天复查
@@ -1358,44 +989,32 @@ class BookmarkNovelSyncService:
         if progress_callback:
             progress_callback("phase", {"phase": f"检测 {len(candidates)} 本候选小说"})
 
-        # 6. 验证并写入 pending
         for novel_id in candidates:
-            source_row = self.db.conn.execute(
-                f"SELECT source_type FROM sources WHERE novel_id = ? AND source_type IN ({source_placeholders}) LIMIT 1",
-                (novel_id, *source_types),
-            ).fetchone()
-            source_type = source_row[0] if source_row else "bookmark_public"
-
-            novel_row = self.db.conn.execute(
-                "SELECT n.title, u.name, n.cover_url FROM novels n LEFT JOIN users u ON u.user_id = n.user_id WHERE n.novel_id = ?",
-                (novel_id,),
-            ).fetchone()
-
-            try:
-                detail = self.api.novel_detail(novel_id)
-                novel_obj = getattr(detail, "novel", None) if detail else None
-                if novel_obj is None:
-                    stats["skipped_deleted"] += 1
-                    continue
-            except InterruptedError:
-                raise
-            except Exception:
-                stats["skipped_deleted"] += 1
+            verdict = self._check_removal_candidate(self.api.novel_detail, novel_id, 'novel', stats, progress_callback)
+            if verdict == 'stop':
+                break
+            if verdict != 'ok':
                 continue
 
-            title = novel_row[0] if novel_row else f"Novel {novel_id}"
-            author = novel_row[1] if novel_row else "未知"
-            cover = novel_row[2] if novel_row else ""
+            novel_row = self.db.conn.execute(
+                f"""SELECT n.title, u.name, n.cover_url, s.source_type FROM sources s
+                    JOIN novels n ON n.novel_id=s.novel_id LEFT JOIN users u ON u.user_id=n.user_id
+                    WHERE s.novel_id=? AND s.source_key=? AND s.source_type IN ({source_placeholders})
+                    ORDER BY s.source_type LIMIT 1""",
+                (novel_id, owner_key, *source_types),
+            ).fetchone()
+            if novel_row is None:
+                continue
+            title, author, cover, source_type = novel_row
 
-            self.db.add_pending_deletion(
+            if not self.db.add_pending_deletion(
                 item_type="novel", item_id=novel_id, reason="unbookmarked",
-                title=title, author_name=author, cover_url=cover, source_type=source_type,
-            )
+                title=title, author_name=author, cover_url=cover, source_type=source_type, source_key=owner_key,
+            ):
+                continue
             stats["new_pending"] += 1
             if progress_callback:
                 progress_callback("phase", {"phase": f"发现取消收藏: {title[:30]}"})
-            _sleep_with_progress_cancel(self.settings.sync.delay_seconds_between_skips, progress_callback)
-
         if progress_callback:
             progress_callback("phase", {"phase": f"收藏检测完成: 新增 {stats['new_pending']} 条待确认"})
         return stats
@@ -1449,7 +1068,7 @@ class BookmarkNovelSyncService:
 
         # 4. 获取已有 pending 记录
         existing_rows = self.db.conn.execute(
-            "SELECT item_id FROM pending_deletions WHERE item_type = 'series' AND status = 'pending'"
+            "SELECT item_id FROM pending_deletions WHERE item_type = 'series' AND (status = 'pending' OR keep_local=1)"
         ).fetchall()
         existing_ids = {row[0] for row in existing_rows}
 
@@ -1474,16 +1093,10 @@ class BookmarkNovelSyncService:
                 (series_id,),
             ).fetchone()
 
-            try:
-                result = self.api.novel_series(series_id)
-                detail = result.get("novel_series_detail") if isinstance(result, dict) else None
-                if detail is None:
-                    stats["skipped_deleted"] += 1
-                    continue
-            except InterruptedError:
-                raise
-            except Exception:
-                stats["skipped_deleted"] += 1
+            verdict = self._check_removal_candidate(self.api.novel_series, series_id, 'novel_series_detail', stats, progress_callback)
+            if verdict == 'stop':
+                break
+            if verdict != 'ok':
                 continue
 
             title = series_row[0] if series_row else ""
@@ -1502,15 +1115,14 @@ class BookmarkNovelSyncService:
                     author = user_row[0]
             cover = series_row[2] if series_row else ""
 
-            self.db.add_pending_deletion(
+            if not self.db.add_pending_deletion(
                 item_type="series", item_id=series_id, reason="unfollowed_series",
                 title=title, author_name=author, cover_url=cover, source_type=None,
-            )
+            ):
+                continue
             stats["new_pending"] += 1
             if progress_callback:
                 progress_callback("phase", {"phase": f"发现取消追更: {title[:30]}"})
-            _sleep_with_progress_cancel(self.settings.sync.delay_seconds_between_skips, progress_callback)
-
         if progress_callback:
             progress_callback("phase", {"phase": f"追更检测完成: 新增 {stats['new_pending']} 条待确认"})
         return stats
@@ -1538,6 +1150,10 @@ class BookmarkNovelSyncService:
                 if progress_callback:
                     progress_callback("phase", {"phase": f"获取收藏列表 ({restrict}) 第{page_count}页"})
                 if response_is_pixiv_error_page(result):
+                    if response_is_rate_limited(result):
+                        raise SyncRateLimited(SyncRateLimited.message)
+                    if response_is_auth_failed(result):
+                        raise SyncAuthFailed(SyncAuthFailed.message)
                     # 错误页意味着远端集合不完整；继续差集会把拉不到的收藏误判为
                     # 「已取消收藏」。与分页异常同等抛出，交由上层中止检测。
                     raise RuntimeError(
@@ -1568,7 +1184,7 @@ class BookmarkNovelSyncService:
         try:
             return fetch_watchlist(
                 self.settings.pixiv, requests.get, self._auto_refresh_web_cookie,
-                lambda: self.rate_limiter.wait(stop_requested=lambda: self._check_cancel(progress_callback)),
+                lambda: self.watchlist_limiter.wait(stop_requested=lambda: self._check_cancel(progress_callback)),
                 lambda: self._check_cancel(progress_callback),
             )
         except InterruptedError:
@@ -1581,12 +1197,13 @@ class BookmarkNovelSyncService:
         observed = self._read_watchlist()
         return {int(item["series_id"]) for item in observed} if observed is not None else None
 
-    def _asset_file_present(self, novel_dir: Path, asset_type: str, asset_url: str) -> bool:
+    def _asset_file_present(self, novel_dir: Path, asset_type: str, asset_url: str, recorded_path: str) -> bool:
         """资源文件是否真的在磁盘上且非空；storage 不提供检查时按「在」处理（测试替身）。"""
         checker = getattr(self.storage, "asset_file_present", None)
         if not callable(checker):
             return True
-        target = self.storage.asset_path(novel_dir, asset_type, _filename_from_url(asset_url))
+        filename = recorded_asset_filename(asset_url, recorded_path)
+        target = self.storage.asset_path(novel_dir, asset_type, filename)
         return bool(checker(target))
 
     def _novel_in_fetch_cooldown(self, novel_id: int) -> bool:
@@ -1612,6 +1229,8 @@ class BookmarkNovelSyncService:
     def _archive_file_row(self, novel_id):
         return self.db.conn.execute(
             "SELECT n.novel_id,n.title,n.caption,n.user_id,n.restrict_value,n.cover_url,n.archive_dir,"
+            "(SELECT local_path FROM assets WHERE novel_id=n.novel_id AND asset_type='cover' "
+            "AND remote_url=n.cover_url AND coalesce(file_hash,'')!='') AS cover_local_path,"
             "u.name AS author_name, EXISTS(SELECT 1 FROM sync_watermarks WHERE sync_type='bookmark_scope_move' "
             "AND key=CAST(n.novel_id AS TEXT)) AS scope_pending FROM novels n LEFT JOIN users u USING(user_id) "
             "WHERE n.novel_id=?", (novel_id,)
@@ -1630,7 +1249,7 @@ class BookmarkNovelSyncService:
         if not (row["cover_url"] or "").strip():
             return True
         cover = self.storage.get_novel_cover_path(dict(row))
-        return bool(row["cover_recorded"] and cover and self.storage.asset_file_present(cover))
+        return bool(row["cover_local_path"] and cover and self.storage.asset_file_present(cover))
 
     def _archive_complete_on_disk(self, novel_id: int, require_assets: bool,
                                   write_markdown: bool | None = None, write_raw_text: bool | None = None) -> bool:
@@ -1678,6 +1297,8 @@ class BookmarkNovelSyncService:
         write_raw_text: bool,
         source_type: str,
         source_key: str | None = None,
+        *,
+        refresh_body: bool = False,
     ) -> dict[str, int]:
         novel_id = int(novel.id)
         if source_type.startswith("bookmark_") and restrict is not None:
@@ -1687,9 +1308,25 @@ class BookmarkNovelSyncService:
         if self._novel_in_fetch_cooldown(novel_id):
             return {"failed": 1, "failed_cooldown": 1}
         try:
-            result = self._repair_archived_assets(novel_id, restrict, source_type, source_key) if download_assets else None
-            if result is None:
+            repair = None
+            if download_assets and not refresh_body:
+                repair = self._repair_archived_assets(novel_id, restrict, source_type, source_key)
+            if repair is None:
                 result = self._sync_novel_inner(novel_id, novel, restrict, download_assets, write_markdown, write_raw_text, source_type, source_key)
+            else:
+                result, attempted = repair
+                if result["failed"]:
+                    repaired = result["assets_downloaded"]
+                    result = self._sync_novel_inner(
+                        novel_id, novel, restrict, download_assets, write_markdown, write_raw_text,
+                        source_type, source_key, attempted_assets=attempted,
+                    )
+                    result["assets_downloaded"] += repaired
+                    result["assets_repaired"] = result["assets_downloaded"]
+                    if not result["failed"] and not self._archive_complete_on_disk(
+                        novel_id, True, write_markdown, write_raw_text,
+                    ):
+                        result.update(failed=1, failed_assets=1)
             if result.get("failed"):
                 self.db.record_novel_fetch_failure(novel_id, NOVEL_FETCH_COOLDOWN_DAYS, NOVEL_FETCH_FAIL_STREAK)
                 return result
@@ -1750,10 +1387,7 @@ class BookmarkNovelSyncService:
 
         if not self.db.novel_archive_complete(novel_id, require_assets=False):
             return None
-        row = self.db.conn.execute(
-            "SELECT n.*,u.name AS author_name FROM novels n LEFT JOIN users u USING(user_id) WHERE novel_id=?",
-            (novel_id,),
-        ).fetchone()
+        row = self._archive_file_row(novel_id)
         if row is None:
             return None
         if source_type.startswith("bookmark_") and restrict and restrict != row["restrict_value"]:
@@ -1762,7 +1396,9 @@ class BookmarkNovelSyncService:
                                                      row["author_name"], novel_id, row["title"])
         missing = [("inline_image", asset["remote_url"]) for asset in mapped_assets(self.db, novel_id)
                    if safe_image_path(self.settings, asset) is None]
-        if row["cover_url"] and not self._asset_file_present(novel_dir, "cover", row["cover_url"]):
+        if row["cover_url"] and (not row['cover_local_path'] or not self._asset_file_present(
+            novel_dir, 'cover', row['cover_url'], row['cover_local_path']
+        )):
             missing.append(("cover", row["cover_url"]))
         missing = list(dict.fromkeys(missing))
         if not missing:
@@ -1773,7 +1409,7 @@ class BookmarkNovelSyncService:
                                                       row["author_name"], novel_id, row["title"], missing)
         self.db.upsert_source(SourceRecord(novel_id, source_type, source_key or str(row["user_id"])))
         return {"skipped": 1, "assets_downloaded": downloaded, "assets_repaired": downloaded,
-                "failed_assets": len(missing) - downloaded, "failed": int(downloaded < len(missing))}
+                "failed_assets": len(missing) - downloaded, "failed": int(downloaded < len(missing))}, set(missing)
 
     def _sync_novel_inner(
         self,
@@ -1785,6 +1421,8 @@ class BookmarkNovelSyncService:
         write_raw_text: bool,
         source_type: str,
         source_key: str | None = None,
+        *,
+        attempted_assets: set[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
         fetched = fetch_novel(self.api, novel_id, fallback_novel=novel,
                               stop_requested=self.stop_requested)
@@ -1799,7 +1437,7 @@ class BookmarkNovelSyncService:
 
         # 3.5 hash增量:读旧hash比对,未变更跳过写盘写库
         existing_row = self.db.conn.execute(
-            "SELECT meta_hash, archive_dir, restrict_value FROM novels WHERE novel_id = ?", (novel_id,)
+            "SELECT meta_hash, archive_dir, restrict_value, series_id FROM novels WHERE novel_id = ?", (novel_id,)
         ).fetchone()
         if existing_row and not source_type.startswith("bookmark_"):
             restrict = None
@@ -1807,7 +1445,7 @@ class BookmarkNovelSyncService:
         existing_text_row = self.db.conn.execute(
             "SELECT text_hash FROM novel_texts WHERE novel_id = ?", (novel_id,)
         ).fetchone()
-        meta_unchanged = existing_row and existing_row[0] == meta_hash
+        meta_unchanged = existing_row and existing_row[0] == meta_hash and existing_row[3] == series_id
         stored_archive = existing_row[1] if existing_row and existing_row[1] else None
         if stored_archive:
             novel_dir = self.storage.resolve_archive_dir(
@@ -1822,14 +1460,17 @@ class BookmarkNovelSyncService:
         expected_assets = list(fetched.assets) if download_assets else []
         missing_assets = expected_assets
         if expected_assets:
-            recorded_urls = self.db.get_recorded_asset_urls(novel_id)
+            recorded = self.db.get_recorded_asset_paths(novel_id)
             # assets 表只说明「下载成功过」：磁盘上被删或截断成空文件的也要重下（S9）
             missing_assets = [
                 (asset_type, asset_url)
                 for asset_type, asset_url in expected_assets
-                if asset_url not in recorded_urls
-                or not self._asset_file_present(novel_dir, asset_type, asset_url)
+                if (asset_type, asset_url) not in recorded
+                or not self._asset_file_present(novel_dir, asset_type, asset_url, recorded[asset_type, asset_url])
             ]
+        missing_count = len(missing_assets)
+        if attempted_assets:
+            missing_assets = [asset for asset in missing_assets if asset not in attempted_assets]
 
         if meta_unchanged and text_unchanged:
             with self.db.transaction():
@@ -1844,8 +1485,8 @@ class BookmarkNovelSyncService:
             record_refresh(self.db, novel_id)
             return {
                 "users": 0, "novels": 0, "texts_updated": 0, "assets_downloaded": assets_downloaded,
-                "failed_assets": len(missing_assets) - assets_downloaded,
-                "failed": int(assets_downloaded < len(missing_assets)),
+                "failed_assets": missing_count - assets_downloaded,
+                "failed": int(assets_downloaded < missing_count),
                 "bookmarks": metadata["total_bookmarks"],
                 "views": metadata["total_views"],
                 "skipped": 1,
@@ -1923,8 +1564,8 @@ class BookmarkNovelSyncService:
             "metadata_updated": int(existing_row is not None and not meta_unchanged),
             "texts_updated": int(not text_unchanged),
             "assets_downloaded": assets_downloaded,
-            "failed_assets": len(missing_assets) - assets_downloaded,
-            "failed": int(assets_downloaded < len(missing_assets)),
+            "failed_assets": missing_count - assets_downloaded,
+            "failed": int(assets_downloaded < missing_count),
             "bookmarks": metadata["total_bookmarks"],
             "views": metadata["total_views"],
         }
@@ -1945,7 +1586,7 @@ class BookmarkNovelSyncService:
             novel_dir = self.storage.novel_dir(restrict, user_id, user_name, novel_id, title)
         records: list[AssetRecord] = []
         for asset_type, asset_url in assets:
-            filename = _filename_from_url(asset_url)
+            filename = asset_filename(asset_url)
             target = self.storage.asset_path(novel_dir, asset_type, filename)
             file_hash = self.storage.download_asset(
                 asset_url,

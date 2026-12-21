@@ -67,14 +67,19 @@ def test_web_deploy_backup_path_nginx_render_and_unit_path() -> None:
     assert 'BACKUP_DIR="${INSTALL_DIR}/.backup/' in update
     assert 'rm -rf "$BACKUP_DIR"' not in update
     assert 'git rev-parse HEAD > "$BACKUP_DIR/previous-commit.txt"' in update
+    assert update.index('backup-db "$BACKUP_DIR/library.db"') < update.index('git fetch origin')
+    assert 'set -euo pipefail' in update
     assert "/tmp/pixiv-novel-sync-backup" not in update
 
     for script in (deploy, update):
         assert "/usr/local/bin:/usr/bin:/bin" in script
         assert "nginx -t &&" not in script
-        assert re.search(r"^sudo nginx -t\s*$", script, re.MULTILINE)
-        assert "envsubst" in script
+        assert "bash scripts/install_nginx.sh" in script
         assert "PIXIV_SERVER_NAME:-pixiv.dongboapp.com" in script
+
+    helper = (ROOT / "scripts/install_nginx.sh").read_text(encoding="utf-8")
+    assert re.search(r"^sudo nginx -t\s*$", helper, re.MULTILINE)
+    assert "envsubst" in helper
 
     apt_line = next(line for line in deploy.splitlines() if "apt install" in line)
     assert "acl" in apt_line.split()

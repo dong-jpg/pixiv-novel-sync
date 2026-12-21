@@ -184,6 +184,72 @@ def _seed_series(
     db.conn.commit()
 
 
+def test_rescue_cover_prefers_current_url_then_latest_download(db: Database) -> None:
+    _seed_series(db)
+    _seed_novel(db, series_id=9)
+    for version in ("first", "second", "third"):
+        db.record_asset(1, "cover", version, f"{version}.jpg", "hash")
+    db.conn.execute("UPDATE assets SET downloaded_at='2026-01-02' WHERE novel_id=1")
+    db.conn.execute("UPDATE assets SET downloaded_at='2026-01-01' WHERE remote_url='second'")
+    for current, expected in (("second", "second.jpg"), (None, "third.jpg"), ("missing", "third.jpg")):
+        db.conn.execute("UPDATE novels SET cover_url=? WHERE novel_id=1", (current,))
+        assert db.get_rescue_cover_asset(1)["local_path"] == expected
+        assert db.get_rescue_series_cover_asset(9)["local_path"] == expected
+    db.conn.execute("UPDATE assets SET downloaded_at='2026-01-03' WHERE remote_url='first'")
+    assert db.get_rescue_cover_asset(1)["local_path"] == "first.jpg"
+    assert db.get_rescue_series_cover_asset(9)["local_path"] == "first.jpg"
+
+
+def test_rescue_series_cover_prefers_current_non_excluded_chapter(db: Database) -> None:
+    _seed_series(db)
+    for novel_id in (1, 2, 3):
+        _seed_novel(db, novel_id=novel_id, series_id=9)
+        db.record_asset(novel_id, "cover", "saved", f"{novel_id}.jpg", "hash")
+    db.conn.execute("UPDATE novels SET cover_url='saved' WHERE novel_id IN (2,3)")
+    db.conn.commit()
+    assert db.get_rescue_series_cover_asset(9)["local_path"] == "2.jpg"
+    db.set_rescue_override("novel", 2, "exclude")
+    assert db.get_rescue_series_cover_asset(9)["local_path"] == "3.jpg"
+    db.set_rescue_override("novel", 3, "exclude")
+    assert db.get_rescue_series_cover_asset(9)["local_path"] == "1.jpg"
+
+
+def test_rescue_chapter_page_and_series_use_one_snapshot(db: Database, monkeypatch):
+    _seed_series(db, 20, status='deleted', total_novels=2)
+    for identity in (10, 11):
+        _seed_novel(db, identity, series_id=20)
+    original = db.get_rescue_series
+
+    def exclude_after_series_lookup(*args, **kwargs):
+        series = original(*args, **kwargs)
+        with Database(db.path) as writer:
+            writer.set_rescue_override('novel', 10, 'exclude')
+        return series
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, 'get_rescue_series', exclude_after_series_lookup)
+        directory = db.list_rescue_series_chapters(20)
+    assert directory['complete_count'] == directory['total'] == 2
+    assert db.list_rescue_series_chapters(20)['total'] == 1
+
+
+def test_catalog_rebuild_updates_only_changed_memberships(db: Database):
+    _seed_series(db, 20)
+    _seed_series(db, 30)
+    for identity in (10, 11, 12):
+        _seed_novel(db, identity, series_id=20)
+    db.rebuild_rescue_catalog()
+    db.conn.execute('UPDATE novels SET series_id=30 WHERE novel_id=10')
+    db.conn.execute('UPDATE novels SET series_id=NULL WHERE novel_id=11')
+    db.rebuild_rescue_catalog()
+    assert [tuple(row) for row in db.conn.execute(
+        'SELECT novel_id, series_id FROM rescue_catalog_memberships ORDER BY novel_id'
+    )] == [(10, 30), (12, 20)]
+    before = db.conn.total_changes
+    db._replace_catalog_memberships()
+    assert db.conn.total_changes == before
+
+
 def test_rebuild_catalog_classifies_items_and_sources(db: Database) -> None:
     _seed_series(db, 200, status="deleted", total_novels=2)
     _seed_novel(db, 201, series_id=200, status="normal", text="章节一")
@@ -1222,6 +1288,61 @@ def test_delete_series_preserves_historical_membership_until_chapter_refresh(
     ).fetchone() is None
 
 
+def _seed_multi_chapter_series(db: Database) -> list[int]:
+    _seed_series(db, 90, status="deleted", total_novels=3, title="多章系列")
+    for novel_id in (91, 92, 93):
+        _seed_novel(db, novel_id, series_id=90, status="deleted", text=f"body {novel_id}")
+        db.upsert_source(SourceRecord(novel_id, "bookmark_public", str(novel_id)))
+    db.rebuild_rescue_catalog()
+    return db.delete_series(90)
+
+
+def _catalog_snapshot(db: Database) -> tuple:
+    ids = sorted(_catalog_ids(db))
+    sources = {
+        key: [s["source_kind"] for s in list_rescue_catalog_sources(db, *key)]
+        for key in ids
+    }
+    memberships = [
+        tuple(row)
+        for row in db.conn.execute(
+            "SELECT novel_id, series_id FROM rescue_catalog_memberships ORDER BY novel_id, series_id"
+        ).fetchall()
+    ]
+    return ids, sources, memberships
+
+
+def test_refresh_rescue_scope_matches_per_chapter_refresh_and_expands_once(
+    db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    per_chapter_ids = _seed_multi_chapter_series(db)
+    assert sorted(per_chapter_ids) == [91, 92, 93]
+    for novel_id in per_chapter_ids:
+        db.refresh_rescue_item("novel", novel_id)
+    expected = _catalog_snapshot(db)
+
+    batch_db = Database(tmp_path / "batch.db")
+    batch_db.init_schema()
+    try:
+        batch_ids = _seed_multi_chapter_series(batch_db)
+        calls: list[int] = []
+        original_expand = Database._expand_catalog_scope
+
+        def counting_expand(self, series_ids, novel_ids):
+            calls.append(1)
+            return original_expand(self, series_ids, novel_ids)
+
+        monkeypatch.setattr(Database, "_expand_catalog_scope", counting_expand)
+        batch_db.refresh_rescue_scope(novel_ids=batch_ids)
+
+        assert len(calls) == 1
+        assert _catalog_snapshot(batch_db) == expected
+    finally:
+        batch_db.close()
+
+
 def test_delete_series_returns_historical_membership_without_unbinding_current_series(
     db: Database,
 ) -> None:
@@ -1303,6 +1424,70 @@ def test_series_strict_success_requires_all_expected_bodies(db: Database) -> Non
     assert item["expected_count"] == 3
     assert item["local_count"] == 3
     assert item["complete_count"] == 3
+
+
+def test_catalog_history_does_not_replace_an_expected_chapter_or_take_latest(db: Database) -> None:
+    from pixiv_novel_sync.sync.series_inventory import remember_order
+
+    _seed_series(db, 20, status="deleted", total_novels=2)
+    _seed_novel(db, 9, series_id=20, text="过去章节")
+    _seed_novel(db, 10, series_id=20, text="当前章节")
+    assert remember_order(db, 20, [10, 11], 2)
+    db.rebuild_rescue_catalog()
+    assert get_rescue_catalog_item(db, "series", 20)["rescue_state"] == "partial"
+    assert db.get_rescue_series(20)["rescue_state"] == "partial"
+    assert db.get_rescue_series_cards([20])[20]["latest_novel_id"] == 10
+    chapters = db.list_rescue_series_chapters(20)["items"]
+    assert [(chapter["novel_id"], chapter["historical"]) for chapter in chapters] == [(10, False), (9, True)]
+    _seed_novel(db, 11, series_id=20, text="最新章节")
+    db.refresh_rescue_item("novel", 11)
+    assert get_rescue_catalog_item(db, "series", 20)["rescue_state"] == "success"
+    assert db.get_rescue_series_cards([20])[20]["latest_novel_id"] == 11
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_excluded_chapter_is_not_inherited_or_linked(db: Database, archived: bool) -> None:
+    _seed_series(db, 20, status="normal" if archived else "deleted", total_novels=3)
+    for chapter in (10, 11, 12):
+        _seed_novel(db, chapter, series_id=20, status="normal")
+    db.set_rescue_override("novel", 11, "exclude")
+    assert db.get_rescue_novel(11, archived=archived) is None
+    assert "novel:11" not in db.get_rescue_items_batch([11], [20])
+    directory = db.list_rescue_series_chapters(20, archived=archived)
+    assert directory["rescue_state"] == "partial" and directory["total"] == 2
+    assert [record["novel_id"] for record in directory["items"]] == [10, 12]
+    nav = db.get_rescue_novel_extras(10, 20, archived=archived)["series_nav"]
+    assert nav["next"]["novel_id"] == 12 and nav["chapter_total"] == 2
+    assert db.get_rescue_series_cards([20])[20]["chapter_count"] == 2
+
+
+def test_new_bookmark_reclassifies_unlisted_chapter_of_pending_parent(db: Database) -> None:
+    _seed_series(db, 20, status="deleted", total_novels=1)
+    _seed_novel(db, 10, series_id=20, status="deleted")
+    db.add_pending_deletion("series", 20, "unfollowed_series", "系列", "作者", "")
+    db.rebuild_rescue_catalog()
+    assert not _catalog_ids(db)
+    db.upsert_source(SourceRecord(10, "bookmark_public", "1"))
+    assert _catalog_ids(db) == {("novel", 10)}
+
+
+def test_refresh_combines_source_queries_even_with_many_requested_ids(db: Database) -> None:
+    import sqlite3
+
+    for identity in range(1, 51):
+        _seed_novel(db, identity, status="deleted")
+        db.upsert_source(SourceRecord(identity, "bookmark_public", "1"))
+    statements = []
+    connection = db.conn
+    if hasattr(connection, 'setlimit'):
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+    connection.set_trace_callback(statements.append)
+    try:
+        result = db.refresh_rescue_scope(novel_ids=list(range(1, 51)))
+    finally:
+        connection.set_trace_callback(None)
+    assert result['sources'] == result['items'] == 50
+    assert len([query for query in statements if 'JOIN sources s ON s.novel_id' in query]) == 1
 
 
 def test_series_is_partial_when_total_unknown_or_any_local_body_missing(

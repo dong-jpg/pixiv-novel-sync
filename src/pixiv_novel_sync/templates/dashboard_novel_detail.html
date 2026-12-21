@@ -469,7 +469,7 @@
             <span v-else>当前未进入救援列表。</span>
             Pixiv 状态：{{ novel.rescue.remote_status || 'unknown' }}
           </p>
-          <p v-if="novel.rescue.pending_removal" class="text-xs text-amber-700 mt-1">这本书还在待确认删除里，确认后会从本地移除。</p>
+          <p v-if="novel.rescue.pending_removal" class="text-xs text-amber-700 mt-1">这本书在「待确认删除」中。确认前请查看移除预览，仍有其他来源的作品会保留。</p>
         </div>
         <span class="self-start px-2 py-1 rounded text-xs font-medium"
               :class="novel.rescue.rescue_state === 'success' ? 'bg-emerald-50 text-emerald-700' : (novel.rescue.rescue_state === 'partial' ? 'bg-amber-50 text-amber-700' : 'bg-gray-100 text-gray-600')">
@@ -582,7 +582,7 @@
 {% include "pixiv_markup.html" %}
 {% include "preference_feedback_scripts.html" %}
 {% if request.args is defined and (request.args.get('analysis_id') or request.args.get('evidence_id')) %}
-<script nonce="{[ csp_nonce() ]}" src="/static/js/work_analysis.js"></script>
+<script nonce="{[ csp_nonce() ]}" src="/static/js/work_analysis.js?v=edc9ab66b10e"></script>
 {% endif %}
 <script nonce="{[ csp_nonce() ]}" src="/static/js/reading_progress_sync.js?v=e39733fc2902"></script>
 <script nonce="{[ csp_nonce() ]}">

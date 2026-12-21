@@ -23,7 +23,7 @@
     <div class="mb-6 pb-4 border-b border-gray-100">
       <h2 class="text-xl font-bold text-gray-900">数据保留期</h2>
       <p class="text-sm text-pixiv-gray mt-1">
-        取消收藏/追更的内容不会立刻删除，先进入「待确认删除」列表；这里控制它在列表里停留多久，以及任务日志保留多长。
+        待确认的记录不会自动过期。可分别设置已处理记录和任务日志的保留天数。
       </p>
     </div>
 
@@ -34,7 +34,7 @@
           <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">已确认记录保留天数</label>
           <input type="number" min="1" v-model.number="settings.pending_deletion_cleanup_confirmed_days"
                  class="block w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-brand-500">
-          <p class="mt-1 text-xs text-pixiv-light">确认删除后，记录本身还留多久便于回溯。待确认的记录不会到期自动消失，只能手动确认或恢复</p>
+          <p class="mt-1 text-xs text-pixiv-light">仅清理已处理的历史记录。「恢复并保留」的决定一直有效，直到同步重新发现这项收藏或追更。</p>
         </div>
         <div>
           <label class="block text-xs font-medium text-pixiv-gray uppercase mb-1.5">任务日志保留天数</label>
@@ -45,7 +45,7 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-4">
-        <button @click="saveSettings" :disabled="saving"
+        <button @click="saveSettings" :disabled="saving || settingsUnconfirmed"
                 class="px-5 py-2 bg-brand-500 text-white hover:bg-brand-600 font-medium text-sm rounded-lg transition-colors shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-2 disabled:opacity-50">
           {{ saving ? '保存中...' : '保存系统设置' }}
         </button>
@@ -96,9 +96,10 @@
         </span>
       </div>
       <label v-if="settings" class="flex items-center gap-2 mt-4 text-sm">
-        <input type="checkbox" v-model="settings.rescue_archive_read_enabled" @change="saveSettings" :disabled="saving">
+        <input type="checkbox" :checked="settings.rescue_archive_read_enabled" @change="saveArchiveAccess" :disabled="saving || settingsUnconfirmed">
         允许持有救援 Token 的设备按作品 ID 阅读未判失效的私人归档（含私密收藏）
       </label>
+      <p v-if="accessMessage" role="status" class="text-sm mt-1">{{ accessMessage }}</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-6 text-sm">
         <div class="p-4 bg-gray-50 rounded-lg border border-gray-100">
           <div class="text-xs text-gray-500">当前 Token 前缀</div>
@@ -110,11 +111,11 @@
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-3 mt-6">
-        <button @click="rotateRescueToken" :disabled="rotatingRescueToken"
+        <button @click="rotateRescueToken" :disabled="rotatingRescueToken || rescueTokenUnconfirmed || !!rescueTokenPlaintext"
                 class="px-4 py-2 bg-brand-500 text-white rounded-lg text-sm font-medium hover:bg-brand-600 disabled:opacity-50">
           {{ rotatingRescueToken ? '轮换中...' : (rescueTokenStatus.configured ? '轮换 Token' : '生成 Token') }}
         </button>
-        <button @click="loadRescueTokenStatus" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-200">
+        <button @click="loadRescueTokenStatus" :disabled="rotatingRescueToken" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-200">
           刷新状态
         </button>
       </div>
@@ -156,6 +157,7 @@
 
       const settings = ref(null);
       const saving = ref(false);
+      const settingsUnconfirmed = ref(false);
       const saveMessage = ref('');
       const saveSuccess = ref(true);
 
@@ -170,15 +172,18 @@
       const rescueTokenMessage = ref('');
       const rescueTokenMessageType = ref('success');
       const rotatingRescueToken = ref(false);
+      const rescueTokenUnconfirmed = ref(false);
       const rescueTokenCopyMessage = ref('');
       const rescueTokenCopyType = ref('success');
       const copyingRescueToken = ref(false);
       let rescueTokenGeneration = 0;
 
+      let saveMessageTimer;
       const showSaveStatus = (msg, success) => {
         saveMessage.value = msg;
         saveSuccess.value = success;
-        setTimeout(() => { saveMessage.value = ''; }, 4000);
+        clearTimeout(saveMessageTimer);
+        if (!settingsUnconfirmed.value) saveMessageTimer = setTimeout(() => { saveMessage.value = ''; }, 4000);
       };
 
       async function loadSettings() {
@@ -192,28 +197,58 @@
 
       // 只发 system 分区：这一页没有同步页的限速/调度字段，走全量端点会把它们
       // 按默认值写回（后端逐字段 payload.get(k, 默认值) 在半份 payload 下就是覆盖）。
-      async function saveSettings() {
-        if (!settings.value) return;
+      const accessMessage = ref('');
+      async function saveArchiveAccess(event) {
+        if (!settings.value || saving.value || settingsUnconfirmed.value) return;
+        const target = event.target;
+        const enabled = target.checked;
         saving.value = true;
+        accessMessage.value = '';
         try {
-          const res = await window.csrfFetch('/api/dashboard/settings/system', {
+          await saveSystemFields({ rescue_archive_read_enabled: enabled });
+          settings.value.rescue_archive_read_enabled = enabled;
+          accessMessage.value = enabled ? '已允许按 ID 阅读私人归档' : '已关闭扩展阅读';
+        } catch (err) {
+          target.checked = Boolean(settings.value.rescue_archive_read_enabled);
+          accessMessage.value = err.message;
+        } finally { saving.value = false; }
+      }
+      async function saveSystemFields(fields) {
+        let res, data;
+        try {
+          res = await window.csrfFetch('/api/dashboard/settings/system', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              pending_deletion_cleanup_confirmed_days: settings.value.pending_deletion_cleanup_confirmed_days,
-              task_log_retention_days: settings.value.task_log_retention_days,
-              rescue_archive_read_enabled: settings.value.rescue_archive_read_enabled,
-            }),
+            body: JSON.stringify(fields),
           });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || !data.ok) {
-            showSaveStatus(`保存失败：${window.errorText(data, res)}`, false);
-            return;
+          data = await res.json();
+        } catch { data = null; }
+        if (res?.ok && data?.ok === true) return data;
+        if (res?.status >= 400 && res.status < 500 && res.status !== 408) {
+          throw new Error(`保存失败：${window.errorText(data, res)}`);
+        }
+        settingsUnconfirmed.value = true;
+        throw new Error('保存结果未确认，请刷新页面核对设置后再操作。');
+      }
+      async function saveSettings() {
+        if (!settings.value || saving.value || settingsUnconfirmed.value) return;
+        const fields = {
+          pending_deletion_cleanup_confirmed_days: settings.value.pending_deletion_cleanup_confirmed_days,
+          task_log_retention_days: settings.value.task_log_retention_days,
+        };
+        if (Object.values(fields).some(value => !Number.isSafeInteger(value) || value < 1)) {
+          showSaveStatus('保留天数必须是大于 0 的整数', false);
+          return;
+        }
+        saving.value = true;
+        try {
+          const data = await saveSystemFields(fields);
+          for (const key of Object.keys(fields)) {
+            if (data.sync && settings.value[key] === fields[key]) settings.value[key] = data.sync[key] ?? fields[key];
           }
-          if (data.sync) settings.value = data.sync;
           showSaveStatus(data.message || '设置已保存', true);
         } catch (err) {
-          showSaveStatus('保存失败：网络错误', false);
+          showSaveStatus(err.message, false);
         } finally {
           saving.value = false;
         }
@@ -249,18 +284,26 @@
       }
 
       async function loadRescueTokenStatus() {
+        if (rotatingRescueToken.value || rescueTokenPlaintext.value) return;
+        const generation = ++rescueTokenGeneration;
         try {
-          const res = await fetch('/api/dashboard/rescue-token/status');
+          const res = await fetch('/api/dashboard/rescue-token/status', {cache: 'no-store'});
           const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.ok === false) throw new Error(window.errorText(data, res));
-          rescueTokenStatus.value = data.data || { configured: false, token_prefix: '', rotated_at: '' };
+          if (generation !== rescueTokenGeneration) return;
+          if (!res.ok || !data?.ok || typeof data.data?.configured !== 'boolean') throw new Error(window.errorText(data, res));
+          rescueTokenStatus.value = data.data;
+          rescueTokenMessage.value = rescueTokenUnconfirmed.value ? '已刷新状态，请核对前缀和最近轮换时间。' : '';
+          rescueTokenMessageType.value = 'success';
+          rescueTokenUnconfirmed.value = false;
         } catch (err) {
+          if (generation !== rescueTokenGeneration) return;
           rescueTokenMessageType.value = 'error';
-          rescueTokenMessage.value = String(err.message || err) || '读取 Token 状态失败';
+          rescueTokenMessage.value = rescueTokenUnconfirmed.value ? '轮换结果仍未确认，请重试刷新状态。' : '读取 Token 状态失败';
         }
       }
 
       async function rotateRescueToken() {
+        if (rotatingRescueToken.value || rescueTokenUnconfirmed.value || rescueTokenPlaintext.value) return;
         if (!confirm('轮换后旧 Token 会立即失效，确认继续吗？')) return;
         const generation = ++rescueTokenGeneration;
         rotatingRescueToken.value = true;
@@ -272,8 +315,13 @@
           const res = await window.csrfFetch('/api/dashboard/rescue-token/rotate', { method: 'POST' });
           const data = await res.json().catch(() => ({}));
           if (generation !== rescueTokenGeneration) return;
-          if (!res.ok || data.ok === false) throw new Error(window.errorText(data, res));
-          rescueTokenPlaintext.value = (data.data && data.data.token) || '';
+          if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+            rescueTokenMessageType.value = 'error';
+            rescueTokenMessage.value = window.errorText(data, res);
+            return;
+          }
+          if (!res.ok || !data?.ok || typeof data.data?.token !== 'string' || !data.data.token.trim()) throw new Error();
+          rescueTokenPlaintext.value = data.data.token;
           rescueTokenStatus.value = {
             configured: true,
             token_prefix: (data.data && data.data.token_prefix) || '',
@@ -284,7 +332,8 @@
         } catch (err) {
           if (generation !== rescueTokenGeneration) return;
           rescueTokenMessageType.value = 'error';
-          rescueTokenMessage.value = String(err.message || err) || 'Token 轮换失败';
+          rescueTokenUnconfirmed.value = true;
+          rescueTokenMessage.value = '轮换结果未确认，旧 Token 可能已失效。请先刷新状态核对。';
         } finally {
           if (generation === rescueTokenGeneration) rotatingRescueToken.value = false;
         }
@@ -335,12 +384,12 @@
       onUnmounted(closeRescueToken);
 
       return {
-        settings, saving, saveMessage, saveSuccess, saveSettings,
+        settings, saving, settingsUnconfirmed, saveMessage, saveSuccess, saveSettings, saveArchiveAccess, accessMessage,
         loadingCache, clearingCache, cacheData, cacheMessage, cacheSuccess,
         fetchCacheStatus, clearCache,
         rescueTokenStatus, rescueTokenPlaintext, rescueTokenMessage, rescueTokenMessageType,
         rescueTokenCopyMessage, rescueTokenCopyType, copyingRescueToken, selectRescueToken,
-        rotatingRescueToken, loadRescueTokenStatus, rotateRescueToken, copyRescueToken, closeRescueToken,
+        rotatingRescueToken, rescueTokenUnconfirmed, loadRescueTokenStatus, rotateRescueToken, copyRescueToken, closeRescueToken,
       };
     }
   });

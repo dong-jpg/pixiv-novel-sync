@@ -369,22 +369,28 @@ class _StreamIdleWatchdog:
             )
 
 
-def _openai_delta_has_progress(delta: Mapping[str, Any]) -> bool:
-    """正文或思考增量（reasoning_content / reasoning）均视为模型正在活跃输出。"""
-    for key in ("content", "reasoning_content", "reasoning"):
-        value = delta.get(key)
-        if isinstance(value, str) and value:
-            return True
-    return False
+@dataclass(slots=True)
+class _StreamState:
+    usage: RequestUsageObserver
+    watchdog: _StreamIdleWatchdog
+    finish_reason: Any = None
+    terminal: bool = False
+    output_present: bool = False
 
-
-def _anthropic_delta_has_progress(delta: Mapping[str, Any]) -> bool:
-    """正文、Extended Thinking 思考块或结构化增量均视为活跃输出。"""
-    for key in ("text", "thinking", "signature", "partial_json"):
-        value = delta.get(key)
-        if isinstance(value, str) and value:
-            return True
-    return False
+    def text_delta(self, delta: Any, field: str, progress_fields: tuple[str, ...]) -> str:
+        """思考与结构化增量可以刷新空闲计时，只有字符串正文可以交付。"""
+        if not isinstance(delta, Mapping):
+            return ""
+        text = delta.get(field)
+        if isinstance(text, str) and text:
+            self.watchdog.mark_progress()
+            return text
+        for key in progress_fields:
+            value = delta.get(key)
+            if isinstance(value, str) and value:
+                self.watchdog.mark_progress()
+                break
+        return ""
 
 
 def _iter_sse_lines(
@@ -490,6 +496,21 @@ def _runtime_config_error(error: ProviderConfigError) -> AIProviderError:
     return AIProviderError(message, category=category, scope="provider")
 
 
+class CandidateGuard:
+    """在首段正文前为其他候选预留时间，正文开始后仅保留取消和路由总时限。"""
+
+    def __init__(self, cancelled: Callable[[], bool], deadline: float | None) -> None:
+        self.cancelled = cancelled
+        self.deadline = deadline
+
+    def __call__(self) -> bool:
+        if self.cancelled():
+            return True
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise AIProviderError("候选模型未在分配时间内返回正文", category="timeout", scope="model")
+        return False
+
+
 def _check_cancelled(
     is_cancelled: Callable[[], bool] | None,
     deadline: float | None = None,
@@ -591,6 +612,10 @@ def _completion_chunk(
 
 
 class AIProvider:
+    _protocol: str
+    _provider_label: str
+    _progress_prefix = ""
+
     def __init__(self, config: AIProviderConfig) -> None:
         self.config = config
         self.session = requests.Session()
@@ -622,6 +647,149 @@ class AIProvider:
         on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
         deadline: float | None = None,
     ) -> Iterator[AIStreamChunk]:
+        _require_enabled(self.config)
+        if not self.config.api_key:
+            raise AIProviderError("Provider 未配置 API key", category="configuration", scope="provider")
+        url, headers, payload = self._generation_request(messages)
+        payload.update(model=model, temperature=temperature, top_p=top_p, max_tokens=max_tokens,
+                       stream=self.config.stream_enabled)
+        max_retries = max(0, self.config.max_retries)
+        attempt = 0
+        while True:
+            ordinal = _before_network_request(request_guard, is_cancelled, deadline)
+            usage = RequestUsageObserver(self._protocol, ordinal, on_usage)
+            stream = None
+            retry_status = None
+            retry_after = None
+            fallback = None
+            completed_message = None
+            try:
+                if payload["stream"]:
+                    stream = _StreamState(usage, _StreamIdleWatchdog(
+                        self.config.timeout_seconds, provider_label=self._provider_label,
+                    ))
+                with self._post(
+                    url, headers=headers, json=payload, stream=payload["stream"],
+                    timeout=self.config.timeout_seconds, route_deadline=deadline,
+                    is_cancelled=is_cancelled, proxies=self._proxies(),
+                ) as response:
+                    if response.status_code >= 400:
+                        error = _http_provider_error(
+                            response, model=model, api_key=self.config.api_key,
+                            is_cancelled=is_cancelled, deadline=deadline,
+                        )
+                        if attempt >= max_retries or response.status_code not in (408, 429, 500, 502, 503, 504):
+                            raise error
+                        retry_status = response.status_code
+                        retry_after = error.retry_after
+                    elif stream is None:
+                        completed_message = self._read_response(response, usage)
+                    else:
+                        yield from self._read_stream(response, stream, is_cancelled, deadline)
+                        if stream.output_present:
+                            return
+                        fallback = "没有返回正文" if stream.terminal else "结束但没有返回正文"
+            except ProviderConfigError as exc:
+                if usage.callback_failed:
+                    raise
+                raise _runtime_config_error(exc) from exc
+            except requests.RequestException as exc:
+                if usage.callback_failed:
+                    raise
+                _check_cancelled(is_cancelled, deadline)
+                if attempt >= max_retries or completed_message is not None or (stream is not None and stream.output_present):
+                    raise _request_provider_error(
+                        exc, provider_label=self._provider_label, api_key=self.config.api_key,
+                    ) from exc
+            finally:
+                usage.finish(terminal=False, missing_reason="interrupted")
+
+            _check_cancelled(is_cancelled, deadline)
+            if completed_message is not None:
+                text, reason = completed_message
+                if text:
+                    yield AIStreamChunk(type="delta", text=text)
+                    _check_cancelled(is_cancelled, deadline)
+                yield _completion_chunk(reason, output_present=bool(text), provider_label=self._provider_label)
+                return
+            if fallback is not None:
+                yield _progress("fallback", f"{self._progress_prefix}流式请求{fallback}，切换为非流式请求",
+                                provider=self._protocol)
+                payload = {**payload, "stream": False}
+                max_retries = 0
+                attempt = 0
+                continue
+            if stream is not None:
+                detail = f"返回 HTTP {retry_status}" if retry_status is not None else "失败"
+                yield _progress(
+                    "retry", f"{self._progress_prefix}流式请求{detail}，准备第 {attempt + 1} 次重试",
+                    provider=self._protocol, attempt=attempt + 1, max_retries=max_retries,
+                    **({"status_code": retry_status} if retry_status is not None else {}),
+                )
+            _sleep_before_retry(_retry_delay(attempt, retry_after), is_cancelled, deadline)
+            attempt += 1
+
+    def _generation_request(
+        self, messages: list[dict[str, str]],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        raise NotImplementedError
+
+    def _read_response(self, response: requests.Response, usage: RequestUsageObserver) -> tuple[str, Any]:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise AIProviderError(f"{self._provider_label} 返回无效 JSON", category="invalid_response") from exc
+        if not isinstance(data, Mapping):
+            raise AIProviderError(f"{self._provider_label} 响应必须是 JSON 对象", category="invalid_response")
+        usage.observe(data.get("usage"), final=True)
+        usage.finish(terminal=True)
+        if data.get("error"):
+            raise _event_provider_error(data["error"], provider_label=self._provider_label, api_key=self.config.api_key)
+        return self._parse_message(data)
+
+    def _parse_message(self, data: Mapping[str, Any]) -> tuple[str, Any]:
+        raise NotImplementedError
+
+    def _read_stream(
+        self, response: requests.Response, stream: _StreamState,
+        is_cancelled: Callable[[], bool] | None, deadline: float | None,
+    ) -> Iterator[AIStreamChunk]:
+        for raw_line in _iter_sse_lines(
+            response, is_cancelled=is_cancelled, deadline=deadline, on_idle_check=stream.watchdog.check,
+        ):
+            _check_cancelled(is_cancelled, deadline)
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                stream.watchdog.check()
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]" and self._protocol == "openai_compatible":
+                stream.terminal = True
+                break
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                stream.watchdog.check()
+                continue
+            if not isinstance(event, Mapping):
+                raise AIProviderError(f"{self._provider_label} 流事件必须是 JSON 对象", category="invalid_response")
+            text = self._parse_stream_event(event, stream)
+            if stream.terminal:
+                break
+            if text:
+                _check_cancelled(is_cancelled, deadline)
+                stream.output_present = True
+                yield AIStreamChunk(type="delta", text=text)
+            else:
+                stream.watchdog.check()
+        stream.usage.finish(terminal=stream.terminal, missing_reason=None if stream.terminal else "interrupted")
+        _check_cancelled(is_cancelled, deadline)
+        if stream.output_present:
+            yield _completion_chunk(stream.finish_reason, output_present=True, provider_label=self._provider_label)
+        else:
+            stream.watchdog.check()
+
+    def _parse_stream_event(self, event: Mapping[str, Any], stream: _StreamState) -> str:
         raise NotImplementedError
 
     def _proxies(self) -> dict[str, str] | None:
@@ -689,12 +857,13 @@ class AIProvider:
             if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and float(raw_timeout) > 0
             else None
         )
-        for limit in (deadline, route_deadline):
+        candidate_deadline = is_cancelled.deadline if isinstance(is_cancelled, CandidateGuard) else None
+        for limit in (deadline, route_deadline, candidate_deadline):
             if limit is None:
                 continue
             remaining = limit - time.monotonic()
             if remaining <= 0:
-                if limit == route_deadline:
+                if limit == route_deadline or limit == candidate_deadline:
                     _check_cancelled(is_cancelled, route_deadline)
                 raise AIProviderError("模型目录同步超过截止时间")
             configured_timeout = kwargs.get("timeout")
@@ -758,21 +927,19 @@ class AIProvider:
             # （与 _response_error_details 同一上限）。
             # 同时对慢速滴水响应施加单次 timeout 墙钟保护，防止每几秒吐空格绕过读超时。
             body = bytearray()
-            chunks_seen = 0
+            def check_body_time() -> None:
+                _check_cancelled(is_cancelled, route_deadline)
+                if non_stream_deadline is not None and time.monotonic() >= non_stream_deadline:
+                    raise AIProviderError(
+                        f"AI API 响应体读取超过 {non_stream_timeout:g} 秒超时",
+                        category="timeout",
+                        scope="model",
+                    )
+
             try:
+                check_body_time()
                 for chunk in response.iter_content(chunk_size=64 * 1024):
-                    _check_cancelled(is_cancelled, route_deadline)
-                    if (
-                        non_stream_deadline is not None
-                        and (chunks_seen > 0 or not chunk)
-                        and time.monotonic() >= non_stream_deadline
-                    ):
-                        raise AIProviderError(
-                            f"AI API 响应体读取超过 {non_stream_timeout:g} 秒超时",
-                            category="timeout",
-                            scope="model",
-                        )
-                    chunks_seen += 1
+                    check_body_time()
                     if not chunk:
                         continue
                     if isinstance(chunk, str):
@@ -783,7 +950,7 @@ class AIProvider:
                             f"{_byte_limit_label(_MAX_ERROR_BODY_BYTES)} 上限"
                         )
                     body.extend(chunk)
-                _check_cancelled(is_cancelled, route_deadline)
+                check_body_time()
             except BaseException:
                 response.close()
                 raise
@@ -952,6 +1119,8 @@ class AIProvider:
 
 class OpenAICompatibleProvider(AIProvider):
     default_base_url = "https://api.openai.com/v1"
+    _protocol = "openai_compatible"
+    _provider_label = "OpenAI-compatible API"
 
     def _resolve_base_url(self) -> str:
         """决定最终请求的 base URL。
@@ -994,368 +1163,44 @@ class OpenAICompatibleProvider(AIProvider):
             "after",
         )
 
-    def stream_generate(
-        self,
-        messages: list[dict[str, str]],
-        model: str,
-        temperature: float,
-        top_p: float,
-        max_tokens: int,
-        *,
-        request_guard: Callable[[], int | None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
-        deadline: float | None = None,
-    ) -> Iterator[AIStreamChunk]:
-        _require_enabled(self.config)
-        if not self.config.api_key:
-            raise AIProviderError(
-                "Provider 未配置 API key",
-                category="configuration",
-                scope="provider",
-            )
-        base_url = self._resolve_base_url()
-        url = f"{base_url}/chat/completions"
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_tokens": max_tokens,
-            "stream": self.config.stream_enabled,
-        }
+    def _generation_request(
+        self, messages: list[dict[str, str]],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
         }
-        if self.config.stream_enabled:
-            yield from self._stream_chat_completions(
-                url,
-                headers,
-                payload,
-                request_guard=request_guard,
-                is_cancelled=is_cancelled,
-                on_usage=on_usage,
-                deadline=deadline,
-            )
-        else:
-            yield from self._non_stream_generate(
-                url,
-                headers,
-                payload,
-                request_guard=request_guard,
-                is_cancelled=is_cancelled,
-                on_usage=on_usage,
-                deadline=deadline,
-            )
+        return f"{self._resolve_base_url()}/chat/completions", headers, {"messages": messages}
 
-    def _stream_chat_completions(
-        self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        *,
-        request_guard: Callable[[], int | None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
-        deadline: float | None = None,
-    ) -> Iterator[AIStreamChunk]:
-        # 7.7: 尊重max_retries配置,不强制最小值3
-        max_retries = max(0, self.config.max_retries)
-        produced_output = False
-        for attempt in range(max_retries + 1):
-            request_ordinal = _before_network_request(request_guard, is_cancelled, deadline)
-            usage = RequestUsageObserver("openai_compatible", request_ordinal, on_usage)
-            delegating_fallback = False
-            try:
-                watchdog = _StreamIdleWatchdog(
-                    self.config.timeout_seconds,
-                    provider_label="OpenAI-compatible API",
-                )
-                with self._post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    stream=True,
-                    timeout=self.config.timeout_seconds,
-                    route_deadline=deadline,
-                    is_cancelled=is_cancelled,
-                    proxies=self._proxies(),
-                ) as response:
-                    if response.status_code in (500, 502, 503, 504, 408, 429):
-                        error = _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                        if attempt < max_retries:
-                            _check_cancelled(is_cancelled, deadline)
-                            yield _progress(
-                                "retry",
-                                f"流式请求返回 HTTP {response.status_code}，准备第 {attempt + 1} 次重试",
-                                provider="openai_compatible",
-                                status_code=response.status_code,
-                                attempt=attempt + 1,
-                                max_retries=max_retries,
-                            )
-                            _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                            continue
-                        raise error
-                    if response.status_code >= 400:
-                        raise _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                    emitted_delta = False
-                    finish_reason: Any = None
-                    for raw_line in _iter_sse_lines(
-                        response,
-                        is_cancelled=is_cancelled,
-                        deadline=deadline,
-                        on_idle_check=watchdog.check,
-                    ):
-                        _check_cancelled(is_cancelled, deadline)
-                        if not raw_line:
-                            watchdog.check()
-                            continue
-                        line = raw_line.strip()
-                        if not line.startswith("data:"):
-                            watchdog.check()
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            usage.finish(terminal=True)
-                            if not emitted_delta:
-                                _check_cancelled(is_cancelled, deadline)
-                                watchdog.check()
-                                yield _progress(
-                                    "fallback",
-                                    "流式请求没有返回正文，切换为非流式请求",
-                                    provider="openai_compatible",
-                                )
-                                delegating_fallback = True
-                                yield from self._non_stream_generate(
-                                    url,
-                                    headers,
-                                    payload,
-                                    max_retries_override=0,
-                                    request_guard=request_guard,
-                                    is_cancelled=is_cancelled,
-                                    on_usage=on_usage,
-                                    deadline=deadline,
-                                )
-                            else:
-                                _check_cancelled(is_cancelled, deadline)
-                                yield _completion_chunk(
-                                    finish_reason,
-                                    output_present=True,
-                                    provider_label="OpenAI-compatible API",
-                                )
-                            return
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError:
-                            watchdog.check()
-                            continue
-                        if not isinstance(event, Mapping):
-                            raise AIProviderError(
-                                "OpenAI-compatible API 流事件必须是 JSON 对象",
-                                category="invalid_response",
-                                scope="provider",
-                            )
-                        usage.observe(event.get("usage"), final=True)
-                        choices = event.get("choices") or []
-                        if not choices:
-                            watchdog.check()
-                            continue
-                        choice = choices[0]
-                        if not isinstance(choice, Mapping):
-                            watchdog.check()
-                            continue
-                        if choice.get("finish_reason") is not None:
-                            finish_reason = choice.get("finish_reason")
-                        delta = choice.get("delta") or {}
-                        if not isinstance(delta, Mapping):
-                            watchdog.check()
-                            continue
-                        text = delta.get("content") or ""
-                        # 与非流式分支一致：有的网关把 content 发成数组分段，
-                        # 当正文交出去会让下游拼接抛 TypeError。
-                        if not isinstance(text, str):
-                            text = ""
-                        if text:
-                            watchdog.mark_progress()
-                            emitted_delta = True
-                            produced_output = True
-                            _check_cancelled(is_cancelled, deadline)
-                            yield AIStreamChunk(type="delta", text=text)
-                        elif _openai_delta_has_progress(delta):
-                            watchdog.mark_progress()
-                        else:
-                            watchdog.check()
-                    usage.finish(terminal=False, missing_reason="interrupted")
-                    if not emitted_delta:
-                        _check_cancelled(is_cancelled, deadline)
-                        watchdog.check()
-                        yield _progress(
-                            "fallback",
-                            "流式请求结束但没有返回正文，切换为非流式请求",
-                            provider="openai_compatible",
-                        )
-                        delegating_fallback = True
-                        yield from self._non_stream_generate(
-                            url,
-                            headers,
-                            payload,
-                            max_retries_override=0,
-                            request_guard=request_guard,
-                            is_cancelled=is_cancelled,
-                            on_usage=on_usage,
-                            deadline=deadline,
-                        )
-                    else:
-                        _check_cancelled(is_cancelled, deadline)
-                        yield _completion_chunk(
-                            finish_reason,
-                            output_present=True,
-                            provider_label="OpenAI-compatible API",
-                        )
-                    return
-            except ProviderConfigError as exc:
-                if usage.callback_failed or delegating_fallback:
-                    raise
-                raise _runtime_config_error(exc) from exc
-            except requests.RequestException as exc:
-                if usage.callback_failed or delegating_fallback:
-                    raise
-                _check_cancelled(is_cancelled, deadline)
-                error = _request_provider_error(
-                    exc,
-                    provider_label="OpenAI-compatible API",
-                    api_key=self.config.api_key,
-                )
-                if produced_output:
-                    # The stream already delivered partial text to the caller; retrying
-                    # re-sends the whole prompt and duplicates output in the saved job.
-                    raise error from exc
-                if attempt < max_retries:
-                    _check_cancelled(is_cancelled, deadline)
-                    yield _progress(
-                        "retry",
-                        f"流式请求失败，准备第 {attempt + 1} 次重试",
-                        provider="openai_compatible",
-                        attempt=attempt + 1,
-                        max_retries=max_retries,
-                    )
-                    _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                    continue
-                raise error from exc
-            finally:
-                usage.finish(terminal=False, missing_reason="interrupted")
+    def _first_choice(self, data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        choices = data.get("choices")
+        if choices is None or (isinstance(choices, list) and not choices):
+            return None
+        if not isinstance(choices, list) or not isinstance(choices[0], Mapping):
+            raise AIProviderError(f"{self._provider_label} 返回无效 choices", category="invalid_response")
+        return choices[0]
 
-    def _non_stream_generate(
-        self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        max_retries_override: int | None = None,
-        *,
-        request_guard: Callable[[], int | None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
-        deadline: float | None = None,
-    ) -> Iterator[AIStreamChunk]:
-        """非流式调用：一次性获取完整响应。"""
-        payload_copy = {**payload, "stream": False}
-        # 7.7: 尊重max_retries配置,不强制最小值3
-        max_retries = max(0, max_retries_override) if max_retries_override is not None else max(0, self.config.max_retries)
-        for attempt in range(max_retries + 1):
-            request_ordinal = _before_network_request(request_guard, is_cancelled, deadline)
-            usage = RequestUsageObserver("openai_compatible", request_ordinal, on_usage)
-            try:
-                response = self._post(
-                    url,
-                    headers=headers,
-                    json=payload_copy,
-                    timeout=self.config.timeout_seconds,
-                    route_deadline=deadline,
-                    is_cancelled=is_cancelled,
-                    proxies=self._proxies(),
-                )
-                with response:
-                    if response.status_code in (500, 502, 503, 504, 408, 429):
-                        error = _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                        if attempt < max_retries:
-                            _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                            continue
-                        raise error
-                    if response.status_code >= 400:
-                        raise _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                    try:
-                        data = response.json()
-                    except ValueError as exc:
-                        raise AIProviderError(
-                            "OpenAI-compatible API 返回无效 JSON",
-                            category="invalid_response",
-                            scope="provider",
-                        ) from exc
-                    if isinstance(data, Mapping):
-                        usage.observe(data.get("usage"), final=True)
-                        usage.finish(terminal=True)
-                    choices = (data.get("choices") or []) if isinstance(data, Mapping) else []
-                    if not choices or not isinstance(choices[0], Mapping):
-                        raise AIProviderError(
-                            "OpenAI-compatible API 返回空 choices",
-                            category="empty_response",
-                            scope="model",
-                            finish_reason="missing",
-                        )
-                    choice = choices[0]
-                    message = choice.get("message") or {}
-                    text = (message.get("content") or "") if isinstance(message, Mapping) else ""
-                    if not isinstance(text, str):
-                        text = ""
-                    if text:
-                        _check_cancelled(is_cancelled, deadline)
-                        yield AIStreamChunk(type="delta", text=text)
-                    _check_cancelled(is_cancelled, deadline)
-                    yield _completion_chunk(
-                        choice.get("finish_reason"),
-                        output_present=bool(text),
-                        provider_label="OpenAI-compatible API",
-                    )
-                    return
-            except ProviderConfigError as exc:
-                if usage.callback_failed:
-                    raise
-                raise _runtime_config_error(exc) from exc
-            except requests.RequestException as exc:
-                if usage.callback_failed:
-                    raise
-                _check_cancelled(is_cancelled, deadline)
-                if attempt < max_retries:
-                    _sleep_before_retry(_retry_delay(attempt), is_cancelled, deadline)
-                    continue
-                raise _request_provider_error(
-                    exc,
-                    provider_label="OpenAI-compatible API",
-                    api_key=self.config.api_key,
-                ) from exc
-            finally:
-                usage.finish(terminal=False, missing_reason="interrupted")
+    def _parse_message(self, data: Mapping[str, Any]) -> tuple[str, Any]:
+        choice = self._first_choice(data)
+        if choice is None:
+            raise AIProviderError(
+                f"{self._provider_label} 返回空 choices", category="empty_response",
+                scope="model", finish_reason="missing",
+            )
+        message = choice.get("message")
+        text = message.get("content") if isinstance(message, Mapping) else None
+        return (text if isinstance(text, str) else ""), choice.get("finish_reason")
+
+    def _parse_stream_event(self, event: Mapping[str, Any], stream: _StreamState) -> str:
+        stream.usage.observe(event.get("usage"), final=True)
+        if event.get("error"):
+            raise _event_provider_error(event["error"], provider_label=self._provider_label, api_key=self.config.api_key)
+        choice = self._first_choice(event)
+        if choice is None:
+            return ""
+        if choice.get("finish_reason") is not None:
+            stream.finish_reason = choice["finish_reason"]
+        return stream.text_delta(choice.get("delta"), "content", ("reasoning_content", "reasoning"))
 
 
 class XAIProvider(OpenAICompatibleProvider):
@@ -1364,6 +1209,9 @@ class XAIProvider(OpenAICompatibleProvider):
 
 class AnthropicProvider(AIProvider):
     default_base_url = "https://api.anthropic.com"
+    _protocol = "anthropic"
+    _provider_label = "Anthropic API"
+    _progress_prefix = "Anthropic "
 
     def _resolve_base_url(self) -> str:
         """归一化 base_url：去掉末尾斜杠；已带 /v1 的不重复拼接。"""
@@ -1392,27 +1240,9 @@ class AnthropicProvider(AIProvider):
             "after_id",
         )
 
-    def stream_generate(
-        self,
-        messages: list[dict[str, str]],
-        model: str,
-        temperature: float,
-        top_p: float,
-        max_tokens: int,
-        *,
-        request_guard: Callable[[], int | None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
-        deadline: float | None = None,
-    ) -> Iterator[AIStreamChunk]:
-        _require_enabled(self.config)
-        if not self.config.api_key:
-            raise AIProviderError(
-                "Provider 未配置 API key",
-                category="configuration",
-                scope="provider",
-            )
-        url = self._resolve_api_path("/messages")
+    def _generation_request(
+        self, messages: list[dict[str, str]],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         system_parts: list[str] = []
         anthropic_messages: list[dict[str, str]] = []
         for message in messages:
@@ -1424,14 +1254,7 @@ class AnthropicProvider(AIProvider):
                 anthropic_messages.append({"role": "assistant", "content": content})
             else:
                 anthropic_messages.append({"role": "user", "content": content})
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": anthropic_messages,
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_tokens": max_tokens,
-            "stream": self.config.stream_enabled,
-        }
+        payload: dict[str, Any] = {"messages": anthropic_messages}
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
         headers = {
@@ -1439,308 +1262,42 @@ class AnthropicProvider(AIProvider):
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
-        if not self.config.stream_enabled:
-            yield from self._non_stream_generate(
-                url,
-                headers,
-                payload,
-                request_guard=request_guard,
-                is_cancelled=is_cancelled,
-                on_usage=on_usage,
-                deadline=deadline,
-            )
-            return
-        # 7.7: 尊重max_retries配置,不强制最小值3
-        max_retries = max(0, self.config.max_retries)
-        produced_output = False
-        for attempt in range(max_retries + 1):
-            request_ordinal = _before_network_request(request_guard, is_cancelled, deadline)
-            usage = RequestUsageObserver("anthropic", request_ordinal, on_usage)
-            delegating_fallback = False
-            try:
-                watchdog = _StreamIdleWatchdog(
-                    self.config.timeout_seconds,
-                    provider_label="Anthropic API",
-                )
-                with self._post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    stream=True,
-                    timeout=self.config.timeout_seconds,
-                    route_deadline=deadline,
-                    is_cancelled=is_cancelled,
-                    proxies=self._proxies(),
-                ) as response:
-                    if response.status_code in (500, 502, 503, 504, 408, 429):
-                        error = _http_provider_error(response, model=model, api_key=self.config.api_key,
-                                                     is_cancelled=is_cancelled, deadline=deadline)
-                        if attempt < max_retries:
-                            _check_cancelled(is_cancelled, deadline)
-                            yield _progress(
-                                "retry",
-                                f"Anthropic 流式请求返回 HTTP {response.status_code}，准备第 {attempt + 1} 次重试",
-                                provider="anthropic",
-                                status_code=response.status_code,
-                                attempt=attempt + 1,
-                                max_retries=max_retries,
-                            )
-                            _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                            continue
-                        raise error
-                    if response.status_code >= 400:
-                        raise _http_provider_error(response, model=model, api_key=self.config.api_key,
-                                                     is_cancelled=is_cancelled, deadline=deadline)
-                    emitted_delta = False
-                    stop_reason: Any = None
-                    for raw_line in _iter_sse_lines(
-                        response,
-                        is_cancelled=is_cancelled,
-                        deadline=deadline,
-                        on_idle_check=watchdog.check,
-                    ):
-                        _check_cancelled(is_cancelled, deadline)
-                        if not raw_line:
-                            watchdog.check()
-                            continue
-                        line = raw_line.strip()
-                        if not line.startswith("data:"):
-                            watchdog.check()
-                            continue
-                        data = line[5:].strip()
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError:
-                            watchdog.check()
-                            continue
-                        if not isinstance(event, Mapping):
-                            raise AIProviderError(
-                                "Anthropic API 流事件必须是 JSON 对象",
-                                category="invalid_response",
-                                scope="provider",
-                            )
-                        event_type = event.get("type")
-                        if event_type == "message_start":
-                            message = event.get("message") or {}
-                            if isinstance(message, Mapping):
-                                usage.observe(message.get("usage"), final=False)
-                            if isinstance(message, Mapping) and message.get("stop_reason") is not None:
-                                stop_reason = message.get("stop_reason")
-                            watchdog.check()
-                        elif event_type == "content_block_delta":
-                            delta = event.get("delta") or {}
-                            text = (delta.get("text") or "") if isinstance(delta, Mapping) else ""
-                            if not isinstance(text, str):
-                                text = ""
-                            if text:
-                                watchdog.mark_progress()
-                                emitted_delta = True
-                                produced_output = True
-                                _check_cancelled(is_cancelled, deadline)
-                                yield AIStreamChunk(type="delta", text=text)
-                            elif isinstance(delta, Mapping) and _anthropic_delta_has_progress(delta):
-                                watchdog.mark_progress()
-                            else:
-                                watchdog.check()
-                        elif event_type == "message_delta":
-                            usage.observe(event.get("usage"), final=True)
-                            delta = event.get("delta") or {}
-                            if isinstance(delta, Mapping) and delta.get("stop_reason") is not None:
-                                stop_reason = delta.get("stop_reason")
-                            watchdog.check()
-                        elif event_type == "message_stop":
-                            usage.finish(terminal=True)
-                            if not emitted_delta:
-                                _check_cancelled(is_cancelled, deadline)
-                                watchdog.check()
-                                yield _progress(
-                                    "fallback",
-                                    "Anthropic 流式请求没有返回正文，切换为非流式请求",
-                                    provider="anthropic",
-                                )
-                                delegating_fallback = True
-                                yield from self._non_stream_generate(
-                                    url,
-                                    headers,
-                                    payload,
-                                    max_retries_override=0,
-                                    request_guard=request_guard,
-                                    is_cancelled=is_cancelled,
-                                    on_usage=on_usage,
-                                    deadline=deadline,
-                                )
-                            else:
-                                _check_cancelled(is_cancelled, deadline)
-                                yield _completion_chunk(
-                                    stop_reason,
-                                    output_present=True,
-                                    provider_label="Anthropic API",
-                                )
-                            return
-                        elif event_type == "error":
-                            error = event.get("error") or {}
-                            raise _event_provider_error(
-                                error,
-                                provider_label="Anthropic API",
-                                api_key=self.config.api_key,
-                            )
-                        else:
-                            watchdog.check()
-                    usage.finish(terminal=False, missing_reason="interrupted")
-                    if not emitted_delta:
-                        _check_cancelled(is_cancelled, deadline)
-                        watchdog.check()
-                        yield _progress(
-                            "fallback",
-                            "Anthropic 流式请求结束但没有返回正文，切换为非流式请求",
-                            provider="anthropic",
-                        )
-                        delegating_fallback = True
-                        yield from self._non_stream_generate(
-                            url,
-                            headers,
-                            payload,
-                            max_retries_override=0,
-                            request_guard=request_guard,
-                            is_cancelled=is_cancelled,
-                            on_usage=on_usage,
-                            deadline=deadline,
-                        )
-                    else:
-                        _check_cancelled(is_cancelled, deadline)
-                        yield _completion_chunk(
-                            stop_reason,
-                            output_present=True,
-                            provider_label="Anthropic API",
-                        )
-                    return
-            except ProviderConfigError as exc:
-                if usage.callback_failed or delegating_fallback:
-                    raise
-                raise _runtime_config_error(exc) from exc
-            except requests.RequestException as exc:
-                if usage.callback_failed or delegating_fallback:
-                    raise
-                _check_cancelled(is_cancelled, deadline)
-                error = _request_provider_error(
-                    exc,
-                    provider_label="Anthropic API",
-                    api_key=self.config.api_key,
-                )
-                if produced_output:
-                    # Partial text already streamed to the caller; retrying would duplicate it.
-                    raise error from exc
-                if attempt < max_retries:
-                    _check_cancelled(is_cancelled, deadline)
-                    yield _progress(
-                        "retry",
-                        f"Anthropic 流式请求失败，准备第 {attempt + 1} 次重试",
-                        provider="anthropic",
-                        attempt=attempt + 1,
-                        max_retries=max_retries,
-                    )
-                    _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                    continue
-                raise error from exc
-            finally:
-                usage.finish(terminal=False, missing_reason="interrupted")
+        return self._resolve_api_path("/messages"), headers, payload
 
-    def _non_stream_generate(
-        self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        max_retries_override: int | None = None,
-        *,
-        request_guard: Callable[[], int | None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-        on_usage: Callable[[int, Mapping[str, Any]], None] | None = None,
-        deadline: float | None = None,
-    ) -> Iterator[AIStreamChunk]:
-        """非流式 fallback：关闭 stream 一次性获取完整响应。"""
-        payload_copy = {**payload, "stream": False}
-        max_retries = max(0, max_retries_override) if max_retries_override is not None else max(0, self.config.max_retries)
-        for attempt in range(max_retries + 1):
-            request_ordinal = _before_network_request(request_guard, is_cancelled, deadline)
-            usage = RequestUsageObserver("anthropic", request_ordinal, on_usage)
-            try:
-                response = self._post(
-                    url,
-                    headers=headers,
-                    json=payload_copy,
-                    timeout=self.config.timeout_seconds,
-                    route_deadline=deadline,
-                    is_cancelled=is_cancelled,
-                    proxies=self._proxies(),
-                )
-                with response:
-                    if response.status_code in (500, 502, 503, 504, 408, 429):
-                        error = _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                        if attempt < max_retries:
-                            _sleep_before_retry(_retry_delay(attempt, getattr(error, "retry_after", None)), is_cancelled, deadline)
-                            continue
-                        raise error
-                    if response.status_code >= 400:
-                        raise _http_provider_error(
-                            response,
-                            model=str(payload.get("model") or ""),
-                            api_key=self.config.api_key,
-                            is_cancelled=is_cancelled, deadline=deadline,
-                        )
-                    try:
-                        data = response.json()
-                    except ValueError as exc:
-                        raise AIProviderError(
-                            "Anthropic API 返回无效 JSON",
-                            category="invalid_response",
-                            scope="provider",
-                        ) from exc
-                    if isinstance(data, Mapping):
-                        usage.observe(data.get("usage"), final=True)
-                        usage.finish(terminal=True)
-                    content_blocks = (data.get("content") or []) if isinstance(data, Mapping) else []
-                    text_parts: list[str] = []
-                    for block in content_blocks:
-                        if not isinstance(block, Mapping):
-                            continue
-                        if block.get("type") == "text":
-                            text = block.get("text") or ""
-                            if isinstance(text, str):
-                                text_parts.append(text)
-                    text = "".join(text_parts)
-                    if text:
-                        _check_cancelled(is_cancelled, deadline)
-                        yield AIStreamChunk(type="delta", text=text)
-                    _check_cancelled(is_cancelled, deadline)
-                    yield _completion_chunk(
-                        data.get("stop_reason") if isinstance(data, Mapping) else None,
-                        output_present=bool(text),
-                        provider_label="Anthropic API",
-                    )
-                    return
-            except ProviderConfigError as exc:
-                if usage.callback_failed:
-                    raise
-                raise _runtime_config_error(exc) from exc
-            except requests.RequestException as exc:
-                if usage.callback_failed:
-                    raise
-                _check_cancelled(is_cancelled, deadline)
-                if attempt < max_retries:
-                    _sleep_before_retry(_retry_delay(attempt), is_cancelled, deadline)
-                    continue
-                raise _request_provider_error(
-                    exc,
-                    provider_label="Anthropic API",
-                    api_key=self.config.api_key,
-                ) from exc
-            finally:
-                usage.finish(terminal=False, missing_reason="interrupted")
+    def _parse_message(self, data: Mapping[str, Any]) -> tuple[str, Any]:
+        blocks = data.get("content")
+        if blocks is None:
+            blocks = []
+        if not isinstance(blocks, list):
+            raise AIProviderError(f"{self._provider_label} 返回无效 content", category="invalid_response")
+        text = "".join(
+            block["text"] for block in blocks
+            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+        return text, data.get("stop_reason")
+
+    def _parse_stream_event(self, event: Mapping[str, Any], stream: _StreamState) -> str:
+        event_type = event.get("type")
+        if event_type == "message_start":
+            message = event.get("message")
+            if isinstance(message, Mapping):
+                stream.usage.observe(message.get("usage"), final=False)
+                if message.get("stop_reason") is not None:
+                    stream.finish_reason = message["stop_reason"]
+        elif event_type == "content_block_delta":
+            return stream.text_delta(event.get("delta"), "text", ("thinking", "signature", "partial_json"))
+        elif event_type == "message_delta":
+            stream.usage.observe(event.get("usage"), final=True)
+            delta = event.get("delta")
+            if isinstance(delta, Mapping) and delta.get("stop_reason") is not None:
+                stream.finish_reason = delta["stop_reason"]
+        elif event_type == "message_stop":
+            stream.terminal = True
+        elif event_type == "error":
+            raise _event_provider_error(
+                event.get("error"), provider_label=self._provider_label, api_key=self.config.api_key,
+            )
+        return ""
 
 
 def create_provider(config: AIProviderConfig) -> AIProvider:

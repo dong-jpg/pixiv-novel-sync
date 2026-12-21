@@ -136,6 +136,23 @@ def test_full_refresh_again_after_seven_days(tmp_path, monkeypatch) -> None:
     assert api.detail_calls == NOVEL_IDS * 2  # 已归档的也重抓
 
 
+def test_full_refresh_still_updates_body_when_cover_is_missing(tmp_path, monkeypatch):
+    settings, api = _env(tmp_path, monkeypatch)
+    services.run_user_backup_task(settings, AUTHOR_ID)
+    db = Database(settings.storage.db_path)
+    try:
+        stale = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        db.update_watermark(MARK_KEY, {"full_refresh_at": {str(AUTHOR_ID): stale}})
+        cover = Path(next(iter(db.get_recorded_asset_paths(NOVEL_IDS[0]).values())))
+        cover.unlink()
+    finally:
+        db.close()
+    monkeypatch.setattr(api, 'webview_novel', lambda novel_id: {'text': 'updated body'})
+    result = services.run_user_backup_task(settings, AUTHOR_ID)
+    assert api.detail_calls == NOVEL_IDS * 2
+    assert result['texts_updated'] == 2 and cover.read_bytes() == b'img'
+
+
 def test_interrupted_full_refresh_is_not_recorded(tmp_path, monkeypatch) -> None:
     settings, api = _env(tmp_path, monkeypatch)
     observed = Database(settings.storage.db_path)

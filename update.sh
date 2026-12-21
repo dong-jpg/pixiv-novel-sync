@@ -10,31 +10,34 @@ NC='\033[0m'
 INSTALL_DIR="${HOME}/pixiv-novel-sync"
 SERVICE_NAME="pixiv-novel-sync"
 FLASK_PORT=5011
-PUBLIC_URL="https://pixiv.dongboapp.com"
+PUBLIC_URL="https://${PIXIV_SERVER_NAME:-pixiv.dongboapp.com}"
 BACKUP_SUFFIX="$(date +%Y%m%d_%H%M%S)"
-BACKUP_DIR="${INSTALL_DIR}/.backup/${BACKUP_SUFFIX}"
+BACKUP_DIR="${INSTALL_DIR}/.backup/${BACKUP_SUFFIX}.$$"
 ENV_BACKUP="${BACKUP_DIR}/.env"
 CONFIG_BACKUP="${BACKUP_DIR}/config.yaml"
-CONFIG_RESTORED=false
+
+copy_missing_config() {
+    local source="$1" target="$2" staged
+    if [ ! -f "$source" ] || [ -f "$target" ]; then
+        return 0
+    fi
+    staged="$(mktemp "${target}.bak.XXXXXXXX")"
+    if ! cp "$source" "$staged" || ! mv -nT "$staged" "$target"; then
+        rm -f "$staged"
+        return 1
+    fi
+    rm -f "$staged"
+    test -f "$target"
+}
 
 restore_config() {
-    if [ "$CONFIG_RESTORED" = "true" ]; then
-        return
-    fi
-    if [ -f "$ENV_BACKUP" ]; then
-        cp -f "$ENV_BACKUP" .env
-        echo "  已恢复 .env"
-    fi
-    if [ -f "$CONFIG_BACKUP" ]; then
-        mkdir -p config
-        cp -f "$CONFIG_BACKUP" config/config.yaml
-        echo "  已恢复 config.yaml"
-    fi
-    CONFIG_RESTORED=true
+    copy_missing_config "$ENV_BACKUP" .env
+    mkdir -p config
+    copy_missing_config "$CONFIG_BACKUP" config/config.yaml
 }
 
 on_error() {
-    echo -e "${RED}更新失败，正在恢复配置...${NC}"
+    echo -e "${RED}更新失败，正在补回缺失的配置。备份目录：${BACKUP_DIR}${NC}" >&2
     restore_config
     exit 1
 }
@@ -42,17 +45,18 @@ on_error() {
 echo -e "${GREEN}=== Pixiv Novel Sync 更新脚本 ===${NC}"
 
 cd "$INSTALL_DIR"
-trap on_error ERR
 
 # 1. 备份配置
 echo -e "${GREEN}[1/6] 备份配置...${NC}"
-mkdir -p "$BACKUP_DIR"
-if [ -f ".env" ]; then
-    cp -f .env "$ENV_BACKUP"
-fi
-if [ -f "config/config.yaml" ]; then
-    cp -f config/config.yaml "$CONFIG_BACKUP"
-fi
+mkdir -p "$INSTALL_DIR/.backup"
+mkdir "$BACKUP_DIR"
+copy_missing_config .env "$ENV_BACKUP"
+copy_missing_config config/config.yaml "$CONFIG_BACKUP"
+
+echo "  创建数据库在线快照并执行 quick_check..."
+"$INSTALL_DIR/.venv/bin/python" -m pixiv_novel_sync.cli --config config/config.yaml --env-file .env backup-db "$BACKUP_DIR/library.db"
+echo "  数据库快照已校验：$BACKUP_DIR/library.db"
+trap on_error ERR
 
 # 2. 拉取最新代码
 echo -e "${GREEN}[2/6] 拉取最新代码...${NC}"
@@ -71,40 +75,29 @@ git merge --ff-only "origin/$UPDATE_BRANCH"
 
 # 3. 清理旧缓存
 echo -e "${GREEN}[3/6] 清理旧缓存...${NC}"
-find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-find . -type f -name "*.pyc" -delete 2>/dev/null || true
+find src/pixiv_novel_sync -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 
 # 4. 更新依赖
 echo -e "${GREEN}[4/6] 更新 Python 依赖...${NC}"
 source .venv/bin/activate
-pip install -e . -q
+python -m pip install -e '.[browser]' -q
+python -m playwright install chromium
 
 # 5. 恢复配置
-echo -e "${GREEN}[5/6] 恢复配置...${NC}"
+echo -e "${GREEN}[5/6] 检查并补回缺失的配置...${NC}"
+trap - ERR
 restore_config
-if [ ! -f "config/config.yaml" ] && [ -f "config/config.yaml.example" ]; then
-    cp -f config/config.yaml.example config/config.yaml
-    echo "  已创建 config.yaml"
-fi
+copy_missing_config config/config.yaml.example config/config.yaml
 
-# 更新 Nginx 配置。只替换这三个占位符，避免把 $host 等 nginx 变量清掉。
+# 更新 Nginx 配置
 echo -e "${GREEN}[5.5/6] 更新 Nginx 配置...${NC}"
-PIXIV_SERVER_NAME="${PIXIV_SERVER_NAME:-pixiv.dongboapp.com}"
-PIXIV_SSL_CERTIFICATE="${PIXIV_SSL_CERTIFICATE:-/etc/ssl/certs/${PIXIV_SERVER_NAME}.pem}"
-PIXIV_SSL_CERTIFICATE_KEY="${PIXIV_SSL_CERTIFICATE_KEY:-/etc/ssl/private/${PIXIV_SERVER_NAME}.key}"
-export PIXIV_SERVER_NAME PIXIV_SSL_CERTIFICATE PIXIV_SSL_CERTIFICATE_KEY
-envsubst '${PIXIV_SERVER_NAME} ${PIXIV_SSL_CERTIFICATE} ${PIXIV_SSL_CERTIFICATE_KEY}' \
-  < config/nginx/pixiv-novel-sync.conf \
-  | sudo tee /etc/nginx/sites-available/pixiv-novel-sync > /dev/null
 
 # 确保缓存目录权限正确
 sudo chmod -R 775 /var/cache/nginx/pixiv_img 2>/dev/null || true
 sudo chmod g+s /var/cache/nginx/pixiv_img 2>/dev/null || true
 sudo setfacl -d -m g::rwx /var/cache/nginx/pixiv_img 2>/dev/null || true
 
-# nginx -t 失败必须中止：写在 && 左边时 set -e 不会退出。
-sudo nginx -t
-sudo systemctl reload nginx
+bash scripts/install_nginx.sh
 echo "  Nginx 配置已更新"
 
 # 更新 systemd 服务配置，清理旧版手工部署留下的脏行

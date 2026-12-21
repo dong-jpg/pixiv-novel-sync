@@ -96,6 +96,7 @@ function environment(url = '/dashboard/novels', options = {}) {
   });
   // Keep the existing base query semantics real, not a copied test implementation.
   const base = read('base.html');
+  vm.runInContext(base.slice(base.indexOf('window.errorText ='), base.indexOf('window.formatDbTime =')), context);
   vm.runInContext(base.slice(base.indexOf('window.readListQuery ='), base.indexOf('window.streamSSE =')), context);
   function execute(html, filename) {
     for (const match of html.matchAll(/<script(?: nonce=\"[^\"]*\")?>([\s\S]*?)<\/script>/g)) {
@@ -354,9 +355,51 @@ test('author -> series -> reader -> author chain preserves each immediate parent
   const next = new URL(novel.state.chapterHref(2), novel.location.origin);
   assert.equal(next.pathname, '/dashboard/novels/2');
   assert.equal(next.searchParams.get('from'), series.currentPath(), 'chapter changes must not create a reader return loop');
-  series.state.continueNovelId.value = 1;
+  series.state.series.value.novels[0].reading_progress = 42;
   series.state.continueReading();
   assert.equal(new URL(series.location.href, series.location.origin).searchParams.get('from'), series.currentPath());
+});
+
+test('series: resume the most recent server chapter with storage unavailable and only one request', async () => {
+  const page = environment('/dashboard/series/2', {fetch: async () => response({novels: [
+    {novel_id: 1, reading_progress: 100, reading_version: 4, last_read_at: '2026-12-03T00:00:00Z'},
+    {novel_id: 2, reading_progress: 17, reading_version: 1, last_read_at: '2026-12-03T01:00:00Z'},
+    {novel_id: 3, reading_progress: 0, reading_version: 8, reading_is_reset: true, last_read_at: '2026-12-04T00:00:00Z'},
+  ]})});
+  Object.defineProperty(page.context, 'localStorage', {get() { throw Error('storage denied'); }});
+  page.mount('dashboard_series_detail.html');
+  await page.start();
+  assert.equal(value(page.state.continueNovelId), 2);
+  assert.deepEqual(Array.from(value(page.state.chaptersWithProgress), chapter => chapter.percent), [100, 17, 0]);
+  page.state.continueReading();
+  assert.equal(new URL(page.location.href, page.location.origin).pathname, '/dashboard/novels/2');
+  assert.deepEqual(page.calls.map(call => call.url), ['/api/dashboard/series/2']);
+  page.dispose();
+});
+
+test('series: saved positions respect server versions, resets and local-only chapters', async () => {
+  const updatedAt = Date.parse('2026-12-05T00:00:00Z');
+  const local = new Map([
+    ['pixivNovelSync:reading:1', JSON.stringify({progress: 0.88, serverVersion: 2, updatedAt})],
+    ['pixivNovelSync:reading:2', JSON.stringify({progress: 0.57, serverVersion: 1, updatedAt})],
+    ['pixivNovelSync:reading:3', JSON.stringify({progress: 0.31, serverVersion: 1, updatedAt})],
+    ['pixivNovelSync:reading:4', JSON.stringify({progress: 0.75, updatedAt: updatedAt - 1})],
+    ['pixivNovelSync:reading:5', JSON.stringify({progress: 3, updatedAt: updatedAt + 1})],
+    ['pixivNovelSync:reading:6', '{broken'],
+  ]);
+  const originals = new Map(local);
+  const page = environment('/dashboard/series/2', {local, fetch: async () => response({novels: [
+    {novel_id: 1, reading_progress: 15, reading_version: 3, last_read_at: '2026-12-03T00:00:00Z'},
+    {novel_id: 2, reading_progress: 0, reading_version: 2, reading_is_reset: true, last_read_at: '2026-12-04T00:00:00Z'},
+    {novel_id: 3, reading_progress: 46, reading_version: 1, last_read_at: '2026-12-04T00:00:00Z'},
+    {novel_id: 4}, {novel_id: 5}, {novel_id: 6},
+  ]})}).mount('dashboard_series_detail.html');
+  await page.start();
+  assert.deepEqual(Array.from(value(page.state.chaptersWithProgress), chapter => chapter.percent), [15, 0, 31, 75, 0, 0]);
+  assert.equal(value(page.state.continueNovelId), 3);
+  assert.deepEqual(local, originals);
+  assert.equal(page.calls.length, 1);
+  page.dispose();
 });
 
 test('scroll state is isolated by complete path/query, stores coordinates only and restores once after render', () => {

@@ -261,7 +261,7 @@
 
 {% block extra_scripts %}
 {% include 'dashboard_ai_controls.html' %}
-<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_preflight.js"></script>
+<script nonce="{[ csp_nonce() ]}" src="/static/js/ai_preflight.js?v=c095f0afb589"></script>
 <script nonce="{[ csp_nonce() ]}">
   initVueApp({
     setup() {
@@ -271,10 +271,16 @@
       const providerModels = reactive({});
       const aiHealth = ref(null);
       const aiHealthLoading = ref(false);
+      const aiHealthError = ref('');
       async function loadAiHealth() {
+        if (aiHealthLoading.value) return;
         aiHealthLoading.value = true;
-        try { aiHealth.value = await window.aiApi.request('/api/dashboard/ai/health'); }
-        catch (e) { aiHealth.value = null; }
+        aiHealthError.value = '';
+        try {
+          const data = await window.aiApi.request('/api/dashboard/ai/health');
+          if (!data?.totals) throw new Error();
+          aiHealth.value = data;
+        } catch { aiHealthError.value = '读取配置健康失败，请重新检查。'; }
         finally { aiHealthLoading.value = false; }
       }
       const modelPools = ref([]);
@@ -467,31 +473,15 @@
           await loadAgents();
         } catch (e) { showAiMessage(e.message, 'error'); }
       }
-      const agentProviderModels = computed(() => {
-        const catalog = providerModels[agentForm.provider_id];
-        return catalog && Array.isArray(catalog.items) ? catalog.items.filter(model => model.routable) : [];
-      });
       const agentBindingValid = computed(() => agentForm.id && !bindingFields.some(key => agentTouched.has(key))
         || (agentForm.binding_type === 'pool' ? agentForm.model_pool_id > 0 : agentForm.provider_id > 0));
       const selectedAgentPoolSummary = computed(() => {
         const selected = modelPools.value.find(pool => pool.id === agentForm.model_pool_id);
         if (!selected) return '';
-        const names = [];
-        const seenProviders = new Set();
-        const seenPools = new Set();
-        let pool = selected;
-        // 最多 8 个池节点（与 ModelRouter 的硬上限一致），顺带防环
-        while (pool && !seenPools.has(pool.id) && seenPools.size < 8) {
-          seenPools.add(pool.id);
-          (pool.members || []).forEach(member => {
-            if (seenProviders.has(member.provider_id)) return;
-            seenProviders.add(member.provider_id);
-            const provider = providers.value.find(item => item.id === member.provider_id);
-            names.push(provider ? provider.name : `Provider #${member.provider_id}`);
-          });
-          pool = pool.fallback_pool_id ? modelPools.value.find(item => item.id === pool.fallback_pool_id) : null;
-        }
-        return names.join('、');
+        return window.AISettings.poolProviderSummary(selected, modelPools.value, providerId => {
+          const provider = providers.value.find(item => item.id === providerId);
+          return provider ? provider.name : `Provider #${providerId}`;
+        });
       });
       const candidateOrderMark = (order) => CANDIDATE_ORDER_MARKS[Number(order) - 1] || `${order}.`;
       // 来源要区分主池成员与第 N 级后备池成员：后备池意味着失败后把同一份 Prompt
@@ -570,16 +560,35 @@
       };
       const loadAgents = async () => { agents.value = await window.aiApi.agents(); };
 
+      const agentDraft = window.AISettings.createDraftGuard({
+        read: () => agentForm,
+        save: () => saveAgent(),
+        discard: () => {},
+        confirm: () => confirm('当前 Agent 的修改尚未保存，确认丢弃修改？') ? 'discard' : 'cancel',
+      });
+      const beforeUnload = event => {
+        if (!agentDraft.isDirty()) return;
+        event.preventDefault();
+        event.returnValue = '';
+      };
+      watch(() => agentForm, () => {
+        window[agentDraft.isDirty() ? 'addEventListener' : 'removeEventListener']('beforeunload', beforeUnload);
+      }, {deep: true});
+
       const clearAgentForm = () => {
         Object.assign(agentForm, { id: 0, name: '', task_type: 'keyword_clean', binding_type: 'fixed', provider_id: 0, model: '', model_pool_id: 0, required_capabilities: [], system_prompt: '', temperature: 0.8, top_p: 0.9, max_tokens: 4000, context_window: 16000, enabled: true });
         agentTouched.clear(); agentOriginal = {};
+        agentDraft.markSaved();
       };
-      const resetAgentForm = () => { if (!agentSaving.value) clearAgentForm(); };
-      const editAgent = (agent) => {
-        if (agentSaving.value) return;
+      const resetAgentForm = async () => {
+        if (!agentSaving.value && await agentDraft.leave() && !candidateDisposed) clearAgentForm();
+      };
+      const editAgent = async (agent) => {
+        if (agentSaving.value || (agentDraft.isDirty() && !await agentDraft.leave()) || candidateDisposed) return;
         Object.assign(agentForm, { id: agent.id, name: agent.name ?? '', task_type: agent.task_type ?? 'keyword_clean', binding_type: agent.binding_type ?? 'fixed', provider_id: agent.provider_id ?? 0, model: agent.model ?? '', model_pool_id: agent.model_pool_id ?? 0, required_capabilities: [...(agent.required_capabilities ?? [])], system_prompt: agent.system_prompt ?? '', temperature: agent.temperature ?? 0.8, top_p: agent.top_p ?? 0.9, max_tokens: agent.max_tokens ?? 4000, context_window: agent.context_window ?? 16000, enabled: agent.enabled ?? true });
         agentOriginal = Object.fromEntries(agentFields.filter(key => Object.hasOwn(agent, key)).map(key => [key, JSON.parse(JSON.stringify(agent[key]))]));
         agentTouched.clear();
+        agentDraft.markSaved();
         // 编辑时顺带解析候选链：改绑定前先看清它现在会调哪些模型
         if (candidateAgentId.value === agent.id) loadCandidateChain(agent.id);
         else candidateAgentId.value = agent.id;
@@ -644,6 +653,7 @@
         loadAiHealth();
       });
       onUnmounted(() => {
+        window.removeEventListener('beforeunload', beforeUnload);
         candidateDisposed = true; ++candidateRequestGeneration;
         candidateChain.value = null; candidateChainError.value = ''; candidateChainLoading.value = false;
         preflightControl.dispose(); preflightText.value = '';
@@ -659,13 +669,13 @@
         preflight, preflightText, preflightOverrideFields, preflightOverrideDraft, preflightOverrideTouched,
         preflightAgent, preflightOverrides, setPreflightOverride, runPreflight, clearPreflight, preflightError,
         planFields, displayPlanValue,
-        filteredAgents, agentProviderModels, agentBindingValid, selectedAgentPoolSummary,
+        filteredAgents, agentBindingValid, selectedAgentPoolSummary,
         candidateAgentId, candidateChain, candidateChainError, candidateChainLoading,
         candidateLimitText, candidateChainTruncated,
         candidateOrderMark, candidateSourceLabel, loadCandidateChain,
         loadProviders, loadModelPools, loadAgents,
         resetAgentForm, editAgent, saveAgent, deleteAgent, seedAgents,
-        aiHealth, aiHealthLoading, loadAiHealth, agentHealth,
+        aiHealth, aiHealthLoading, aiHealthError, loadAiHealth, agentHealth,
         agentSearch, onlyBadBindings, selectedAgentIds, batchPreview, batchRebindError, batchRebindBusy,
         batchEligibleAgents, toggleAgentSelection, selectAllAgents,
         openBatchRebind, closeBatchRebind, batchRebind, batchSetEnabled, batchBindingSummary,

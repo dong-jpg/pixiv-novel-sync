@@ -366,9 +366,12 @@ function recommendationPage(answer) {
   const window = {useRecommendations: () => ({loadRecommendationItems: async () => {}}),
     errorText: () => 'synthetic request failure', initVueApp: options => { state = options.setup(); },
     csrfFetch: async (url, options) => { calls.push({url, options}); return answer(url, options, response); }};
-  const context = vm.createContext({window, Vue: {ref: value => ({value}), computed: get => ({get value() { return get(); }}), onMounted() {}},
+  const context = vm.createContext({window, Vue: {ref: value => ({value}), computed: get => ({get value() { return get(); }}), onMounted() {}, onUnmounted() {}},
+    document: {addEventListener() {}, removeEventListener() {}}, clearTimeout() {},
     setTimeout: () => 0, fetch: async () => response({job: {status: 'succeeded', stats: {stats: {saved: 0}}}})});
   const file = path.resolve(__dirname, '../src/pixiv_novel_sync/templates/dashboard_preferences.html');
+  const base = fs.readFileSync(path.join(path.dirname(file), 'base.html'), 'utf8');
+  vm.runInContext(base.slice(base.indexOf('window.readJson ='), base.indexOf('window.formatDbTime =')), context);
   const script = fs.readFileSync(file, 'utf8').match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
   vm.runInContext(script, context, {filename: file});
   state.selected.value = {id: 9}; state.searchPlan.value = {queries: [{query: 'STALE'}]};

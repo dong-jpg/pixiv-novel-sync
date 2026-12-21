@@ -30,12 +30,10 @@ class AuthorHistoryCursor:
     def _valid_digest(value):
         return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
-    def verify(self, offset, ids, next_offset):
+    def advance(self, offset, ids, next_offset):
         if (offset != self.offset or any(type(identity) is not int or not 0 < identity < 2**63 for identity in ids)
                 or len(set(ids)) != len(ids) or (not ids and next_offset is not None)):
             raise ValueError("invalid author page")
-
-    def advance(self, offset, ids, next_offset):
         digest = self.digest
         for identity in ids:
             digest = hashlib.sha256(bytes.fromhex(digest) + identity.to_bytes(8, "big")).hexdigest()

@@ -41,12 +41,14 @@ def feed(tmp_path, monkeypatch):
 def test_bounded_feed_resumes_and_downloads_every_discovered_id_after_restart(feed):
     result = feed.service.sync_following_updates()
     assert result["feed_backlog"] and result["feed_pending"] == 4
+    assert result["feed_history_pages"] == 2
     assert len(feed.api.detail_calls) == 2
     feed.db.close()
     feed.service.db = feed.db = Database(feed.settings.storage.db_path)
     for unused in range(8):
         result = feed.service.sync_following_updates()
     assert result["feed_pending"] == 0
+    assert result["feed_history_pages"] == 0
     assert sorted(feed.api.detail_calls) == list(range(1, 13))
     before = list(feed.api.detail_calls)
     feed.service.sync_following_updates()
@@ -77,6 +79,70 @@ def test_removed_anchor_resets_to_verified_contiguous_pages(feed):
         feed.service.sync_following_updates()
     assert set(feed.api.feeds["public"]) <= set(feed.api.detail_calls)
     assert feed.db.get_watermark("following_feed:999:public")["completed_at"]
+
+
+def test_missing_deep_anchor_keeps_progress_and_tries_the_previous_anchor(feed):
+    feed.settings.sync.max_items_per_run = 30
+    feed.api.feeds["public"] = list(range(30, 0, -1))
+    for unused in range(4):
+        feed.service.sync_following_updates()
+    key = "following_feed:999:public"
+    saved = feed.db.get_watermark(key)
+    anchor = saved["anchor_offset"]
+    assert anchor >= 8
+    feed.api.feeds["public"][anchor:anchor + 2] = [71, 72]
+    result = feed.service.sync_following_updates()
+    recovery = feed.db.get_watermark(key)
+    assert result["feed_anchor_resets"] == 1
+    assert result["feed_history_pages"] == 0
+    assert result["feed_public_reset_reason"] == "anchor_mismatch"
+    assert recovery["offset"] == saved["offset"]
+    assert recovery["recovery"]["anchor_offset"] == anchor - 2
+    assert not recovery["completed_at"]
+    feed.db.close()
+    feed.service.db = feed.db = Database(feed.settings.storage.db_path)
+    feed.api.feed_calls.clear()
+    recovery_result = feed.service.sync_following_updates()
+    assert recovery_result["feed_history_pages"] == 0
+    assert ("public", anchor - 2) in feed.api.feed_calls
+    assert {71, 72} <= set(feed.api.detail_calls)
+    for unused in range(20):
+        result = feed.service.sync_following_updates()
+        if not result.get("feed_backlog"):
+            break
+    assert feed.db.get_watermark(key)["completed_at"]
+    assert set(feed.api.feeds["public"]) <= set(feed.api.detail_calls)
+
+
+def test_full_new_page_every_round_still_advances_backfill(feed):
+    feed.settings.sync.max_items_per_run = 30
+    for turn in range(10):
+        if turn:
+            feed.api.feeds["public"][:0] = [100 + turn * 2, 99 + turn * 2]
+        feed.api.feed_calls.clear()
+        result = feed.service.sync_following_updates()
+        assert sum(scope == "public" for scope, offset in feed.api.feed_calls) <= 4
+        assert result["feed_history_pages"] == (1 if turn else 2)
+        if not result.get("feed_backlog"):
+            break
+    assert result.get("feed_public_completed_at")
+    assert set(feed.api.feeds["public"]) == set(feed.api.detail_calls)
+
+
+@pytest.mark.parametrize("reason, message", [("rate_limited", "Rate Limit"), ("auth_failed", "invalid_grant")])
+@pytest.mark.parametrize("stale", [False, True])
+def test_membership_account_failure_stops_both_scopes_and_downloads(feed, reason, message, stale):
+    feed.db.conn.execute("INSERT INTO following_feed_pending VALUES(999, 505, ?, 'public', NULL)", (AUTHOR_ID,))
+    if stale:
+        feed.db.update_watermark("following_public:999", {})
+    else:
+        save_following_snapshot(feed.db, 999, [])
+    feed.api.user_following = lambda **kwargs: {"error": {"message": message}}
+    result = feed.service.sync_following_updates()
+    assert result["aborted_reason"] == reason
+    assert not feed.api.detail_calls
+    assert ("private", 0) not in feed.api.feed_calls
+    assert feed.db.conn.execute("SELECT COUNT(*) FROM following_feed_pending").fetchone()[0] == 1
 
 
 def test_failed_feed_scope_does_not_starve_persisted_downloads(feed):

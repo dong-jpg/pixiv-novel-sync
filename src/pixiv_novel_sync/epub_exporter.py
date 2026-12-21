@@ -18,6 +18,7 @@ from . import pixiv_markup
 
 # 恶意正文可以塞上万个 [newpage]；超过这个数的分页并进最后一个文件（页内锚点仍可跳转）
 MAX_SECTIONS = 500
+_MAX_IMAGE_BYTES = 8 * 1024**2
 # XML 1.0 不允许的字符：C0 控制符（保留 \t \n \r）、孤立代理项、U+FFFE / U+FFFF。
 # lxml 遇到它们要么报错要么生成阅读器打不开的文件，先剔掉
 _XML_INVALID_RE = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
@@ -52,7 +53,8 @@ def create_epub_from_novel(
     book.set_language(lang)
     book.add_author(author)
 
-    cover_page = _add_cover(book, cover_path)
+    cover_page, cover_size = _add_cover(book, cover_path, image_budget)
+    image_budget -= cover_size
     style = epub.EpubItem(uid="style", file_name="style/main.css", media_type="text/css", content=_STYLE)
     book.add_item(style)
 
@@ -60,20 +62,14 @@ def create_epub_from_novel(
     embedded = {}
     markers = {f"{block['kind']}:{block['id']}" for page in pages for block in page if block['type'] == 'image'}
     for marker, path in (inline_images or {}).items():
+        if image_budget <= 0:
+            break
         if marker not in markers:
             continue
-        limit = min(image_budget, 8 * 1024**2)
-        try:
-            if not 0 < path.stat().st_size <= limit:
-                continue
-            with path.open('rb') as stream:
-                content = stream.read(limit + 1)
-        except OSError:
+        image_data = _read_image(path, image_budget)
+        if image_data is None:
             continue
-        kind = _sniff_image(content)
-        if not kind or len(content) > limit:
-            continue
-        extension, media_type = kind
+        content, extension, media_type = image_data
         image_id = f"illustration_{len(embedded) + 1}"
         filename = f"images/{image_id}.{extension}"
         book.add_item(epub.EpubItem(uid=image_id, file_name=filename, media_type=media_type, content=content))
@@ -150,7 +146,7 @@ def _xml_safe(value: str) -> str:
 
 
 def _sniff_image(data: bytes) -> tuple[str, str] | None:
-    """按文件头认封面格式；只收 EPUB 核心媒体类型，认不出就不放封面。"""
+    """按文件头判断图片格式，只收 EPUB 核心媒体类型。"""
     if data.startswith(b"\xff\xd8\xff"):
         return "jpg", "image/jpeg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -162,17 +158,29 @@ def _sniff_image(data: bytes) -> tuple[str, str] | None:
     return None
 
 
-def _add_cover(book: epub.EpubBook, cover_path: Path | None) -> epub.EpubCoverHtml | None:
-    if cover_path is None:
+def _read_image(path: Path | None, image_budget: int) -> tuple[bytes, str, str] | None:
+    limit = min(image_budget, _MAX_IMAGE_BYTES)
+    if path is None or limit <= 0:
         return None
     try:
-        data = cover_path.read_bytes()
+        size = path.stat().st_size
+        if not 0 < size <= limit:
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(size + 1)
     except OSError:
         return None
-    kind = _sniff_image(data)
-    if kind is None:
+    if len(data) != size:
         return None
-    extension, media_type = kind
+    kind = _sniff_image(data)
+    return (data, *kind) if kind else None
+
+
+def _add_cover(book: epub.EpubBook, cover_path: Path | None, image_budget: int) -> tuple[epub.EpubCoverHtml | None, int]:
+    image_data = _read_image(cover_path, image_budget)
+    if image_data is None:
+        return None, 0
+    data, extension, media_type = image_data
     # 不用 book.set_cover：它按文件名猜媒体类型，PNG/WebP 封面也会被写成固定的 cover.jpg
     image_name = f"images/cover.{extension}"
     image = epub.EpubCover(file_name=image_name)
@@ -182,7 +190,7 @@ def _add_cover(book: epub.EpubBook, cover_path: Path | None) -> epub.EpubCoverHt
     page = epub.EpubCoverHtml(image_name=image_name)
     book.add_item(page)
     book.add_metadata(None, "meta", "", {"name": "cover", "content": image.id})
-    return page
+    return page, len(data)
 
 
 def _build_sections(pages: list[list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], dict[int, tuple[int, str | None]]]:

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from pixiv_novel_sync.models import NovelTextRecord, SourceRecord
 from pixiv_novel_sync.preferences import PreferenceAnalyzer
 from pixiv_novel_sync.recommendations import RecommendationService, _SERIES_PAGE_SAFETY_LIMIT
 from pixiv_novel_sync.settings import PixivSettings, Settings, StorageSettings, SyncSettings
@@ -93,6 +94,48 @@ def test_min_text_length_change_rebuilds_the_accumulator(tmp_path: Path):
     assert acc["novel_count"] == 1
     assert db.top_preference_terms("keyword", 10) == [{"name": "新词", "count": 1}]
     db.close()
+
+
+def test_preference_samples_and_remaining_count_skip_whitespace_only_bodies(tmp_path):
+    with Database(tmp_path / 'rec.db') as db:
+        db.init_schema()
+        for identity, text in ((1, '\n　 \t'), (2, '正文')):
+            db.conn.execute(
+                """INSERT INTO novels(novel_id, user_id, title, visible, restrict_value, x_restrict,
+                       text_length, total_bookmarks, total_views, tags_json, raw_json, meta_hash)
+                   VALUES (?, 1, '书名', 1, 'public', 0, 1200, 0, 0, '[]', '{}', 'hash')""",
+                (identity,),
+            )
+            db.upsert_novel_text(NovelTextRecord(identity, text, None, 'hash'))
+        db.upsert_source(SourceRecord(2, 'bookmark_public', '1'))
+        db.upsert_source(SourceRecord(2, 'user_backup', '1'))
+        assert db.count_unanalyzed_preference_rows() == 1
+        assert [row['novel_id'] for row in db.fetch_preference_source_rows()] == [2]
+        batch = db.fetch_unanalyzed_preference_rows(batch_size=1)
+        assert [row['novel_id'] for row in batch] == [2]
+        assert set(batch[0]['source_types'].split(',')) == {'bookmark_public', 'user_backup'}
+
+
+def test_recommendation_page_counts_and_lists_the_same_snapshot(tmp_path):
+    with Database(tmp_path / 'rec.db') as reader, Database(tmp_path / 'rec.db') as writer:
+        reader.init_schema()
+        profile = reader.create_preference_profile({'name': '测试'})
+        run = reader.create_recommendation_run(profile, {})
+        item = reader.upsert_recommendation_item({
+            'run_id': run, 'profile_id': profile, 'item_type': 'novel', 'novel_id': 42,
+        })
+
+        def dismiss_before_page_fetch(statement):
+            if 'SELECT * FROM recommendation_items' in statement:
+                writer.update_recommendation_item_status(item, 'dismissed')
+
+        reader.conn.set_trace_callback(dismiss_before_page_fetch)
+        try:
+            page = reader.list_recommendation_items_paged()
+        finally:
+            reader.conn.set_trace_callback(None)
+        assert page['total'] == len(page['items']) == 1
+        assert reader.list_recommendation_items_paged()['total'] == 0
 
 
 def test_preferences_page_keeps_running_jobs_in_the_background() -> None:
@@ -642,7 +685,8 @@ def test_candidate_exposes_restriction_and_preference_risks(tmp_path: Path) -> N
     db.close()
 
 
-def test_series_length_caps_pagination(tmp_path: Path):
+@pytest.mark.parametrize("failure, expected_calls", [("cursor", 2), ("duplicate", 2), ("overflow", _SERIES_PAGE_SAFETY_LIMIT)])
+def test_series_length_rejects_invalid_pagination(tmp_path: Path, failure, expected_calls):
     db = Database(tmp_path / "rec.db")
     db.init_schema()
     service = RecommendationService(db, make_settings(tmp_path))
@@ -653,19 +697,159 @@ def test_series_length_caps_pagination(tmp_path: Path):
 
         def novel_series(self, **kwargs):
             self.calls += 1
-            return {"novels": [{"text_length": 1000}], "next_url": "https://example.test/next"}
-
-        def parse_qs(self, url):
-            return {"series_id": 1} if url else None
+            identity = 1 if failure == "duplicate" else self.calls
+            cursor = 1 if failure == "cursor" else self.calls
+            return {"novels": [{"id": identity, "text_length": 1000}],
+                    "next_url": f"https://app-api.pixiv.net/v2/novel/series?series_id=1&last_order={cursor}"}
 
     api = LoopingApi()
-    total_length, total_count = service._series_length(api, 1)
-
-    # 永远返回 next_url 的接口必须被安全上限截断，而不是无限翻页
-    assert api.calls == _SERIES_PAGE_SAFETY_LIMIT
-    assert total_count == _SERIES_PAGE_SAFETY_LIMIT
-    assert total_length == _SERIES_PAGE_SAFETY_LIMIT * 1000
+    with pytest.raises(ValueError):
+        service._series_length(api, 1)
+    assert api.calls == expected_calls
     db.close()
+
+
+def test_series_length_validates_and_advances_real_cursor(tmp_path):
+    service = RecommendationService(None, make_settings(tmp_path))
+    calls = []
+
+    def novel_series(series_id, last_order=None):
+        calls.append((series_id, last_order))
+        return {"novels": [{"id": len(calls), "text_length": 500}],
+                "next_url": None if last_order else "https://app-api.pixiv.net/v2/novel/series?series_id=4&last_order=3"}
+
+    assert service._series_length(SimpleNamespace(novel_series=novel_series), 4) == (1000, 2)
+    assert calls == [(4, None), (4, "3")]
+    assert service.rate_limiter.default_delay == 0
+
+
+@pytest.fixture
+def scheduled_series(tmp_path):
+    settings = make_settings(tmp_path)
+    settings.pixiv.user_id = 7
+    with Database(tmp_path / 'rec.db') as db:
+        db.init_schema()
+        profile_id = db.create_preference_profile({'name': '默认', 'is_default': True})
+        candidate = SimpleNamespace(id=101, series=SimpleNamespace(id=17), title='候选系列')
+        api = SimpleNamespace(
+            search_novel=lambda **kwargs: SimpleNamespace(novels=[candidate], next_url=None),
+            parse_qs=lambda url: None,
+            novel_series=lambda **kwargs: {
+                'novel_series_detail': {'id': 17, 'content_count': 1},
+                'novels': [{'id': 101, 'text_length': 1000}], 'next_url': None,
+            },
+        )
+        yield SimpleNamespace(db=db, api=api, settings=settings, inventory={'profile_id': profile_id, 'backlog': 0},
+                              plan={'queries': ['标签']})
+
+
+def _run_scheduled_series(case, **kwargs):
+    return RecommendationService(case.db, case.settings, api=case.api).run(
+        search_plan=case.plan, scheduled_inventory=case.inventory, **kwargs,
+    )['stats']
+
+
+def test_series_cache_scopes_to_owner_expires_and_manual_search_stays_live(scheduled_series):
+    case = scheduled_series
+    first = _run_scheduled_series(case)
+    assert first['network_requests'] == 2 and first['series_cache_hits'] == 0
+    cached = _run_scheduled_series(case)
+    assert cached['network_requests'] == cached['series_cache_hits'] == 1
+    live = RecommendationService(case.db, case.settings, api=case.api).run(search_plan=case.plan)['stats']
+    assert live['network_requests'] == 2 and live['series_cache_hits'] == 0
+    case.settings.pixiv.user_id = 8
+    assert _run_scheduled_series(case)['network_requests'] == 2
+    case.settings.pixiv.user_id = 7
+    case.db.conn.execute("UPDATE recommendation_series_cache SET checked_at=datetime('now','-37 hours')")
+    assert _run_scheduled_series(case)['network_requests'] == 2
+    case.settings.pixiv.user_id = None
+    assert _run_scheduled_series(case)['network_requests'] == 2
+    assert case.db.conn.execute('SELECT count(*) FROM recommendation_series_cache').fetchone()[0] == 1
+
+
+def test_series_cache_and_run_are_published_together_with_measured_stats(scheduled_series, monkeypatch):
+    from pixiv_novel_sync import recommendations
+
+    case = scheduled_series
+    clock = iter(range(1000))
+    monkeypatch.setattr(recommendations, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    case.api.novel_series = lambda **kwargs: {
+        'novel_series_detail': {'content_count': '2'},
+        'novels': [{'id': 101, 'text_length': 21_000}, {'id': 102, 'text_length': 700}], 'next_url': None,
+    }
+    stats = _run_scheduled_series(case)
+    assert stats['saved'] == 1
+    assert all(stats[key] > 0 for key in ('search_ms', 'score_ms', 'publish_ms', 'series_ms'))
+    assert stats == case.db.list_recommendation_runs()[0]['stats']
+    assert case.db.cached_recommendation_series(7, 17) == (21_700, 2)
+
+
+@pytest.mark.parametrize('invalid', ['count', 'missing_count', 'wrong_id', 'missing_length', 'truncated'])
+def test_unverified_series_statistics_are_not_persisted(scheduled_series, invalid):
+    case = scheduled_series
+    page = case.api.novel_series()
+    if invalid == 'count':
+        page['novel_series_detail']['content_count'] = 3
+    elif invalid == 'missing_count':
+        page.pop('novel_series_detail')
+    elif invalid == 'wrong_id':
+        page['novel_series_detail']['id'] = 18
+    elif invalid == 'missing_length':
+        page['novels'][0].pop('text_length')
+    else:
+        page.pop('next_url')
+    case.api.novel_series = lambda **kwargs: page
+    stats = _run_scheduled_series(case)
+    assert stats['saved'] == 0 and stats['network_requests'] == 2
+    if invalid in ('count', 'wrong_id', 'truncated'):
+        assert stats['incomplete'] and stats['candidate_errors'] == 1
+    assert case.db.cached_recommendation_series(7, 17) is None
+
+
+def test_cancelled_or_rolled_back_publish_does_not_seed_series_cache(scheduled_series, monkeypatch):
+    case = scheduled_series
+    with pytest.raises(InterruptedError):
+        _run_scheduled_series(case, claim_finalization=lambda: False)
+    assert case.db.cached_recommendation_series(7, 17) is None
+    assert case.db.list_recommendation_runs()[0]['stats']['network_requests'] == 2
+    original = case.db.update_recommendation_run
+
+    def reject_success(run_id, status, **kwargs):
+        if status == 'succeeded':
+            raise RuntimeError('发布被中断')
+        original(run_id, status, **kwargs)
+
+    monkeypatch.setattr(case.db, 'update_recommendation_run', reject_success)
+    with pytest.raises(RuntimeError, match='发布被中断'):
+        _run_scheduled_series(case)
+    assert case.db.cached_recommendation_series(7, 17) is None
+
+
+def test_series_cache_capacity_evicts_oldest_entries_across_accounts(scheduled_series, monkeypatch):
+    from pixiv_novel_sync.storage import recommendations
+
+    monkeypatch.setattr(recommendations, 'SERIES_CACHE_LIMIT', 2)
+    db = scheduled_series.db
+    db.cache_recommendation_series(7, {1: (1000, 2), 2: (3000, 5)})
+    db.cache_recommendation_series(8, {3: (800, 1)})
+    assert db.cached_recommendation_series(7, 1) is None
+    assert db.cached_recommendation_series(7, 2) == (3000, 5)
+    assert db.cached_recommendation_series(8, 3) == (800, 1)
+
+
+def test_plan_reserves_refined_terms_and_rotates_when_truncated(tmp_path):
+    with Database(tmp_path / "rec.db") as db:
+        db.init_schema()
+        service = RecommendationService(db, make_settings(tmp_path))
+        profile = {"profile": {"search_strategy": {
+            "primary_tags": [f"tag{index}" for index in range(20)],
+            "precise_queries": [f"title{index}" for index in range(12)],
+        }}, "stats": {"refined_keywords": [f"cleaned{index}" for index in range(12)]}}
+        first = service.build_search_plan(profile, {"max_queries": 8})["queries"]
+        second = service.build_search_plan(profile, {"max_queries": 8, "query_offset": 1})["queries"]
+        assert len(first) == 8 and first != second
+        assert {entry["type"] for entry in first} == {"tag", "combined", "keyword"}
+        assert any(entry["query"] == "cleaned0" for entry in first)
 
 
 def test_run_accepts_progress_callback_and_reports_progress(tmp_path: Path):
@@ -704,6 +888,84 @@ def test_run_accepts_progress_callback_and_reports_progress(tmp_path: Path):
     # 至少发出过 phase 进度事件
     assert "phase" in events
     db.close()
+
+
+def test_scheduled_request_budget_counts_retries_and_keeps_previous_results(tmp_path, monkeypatch):
+    from pixiv_novel_sync import recommendations
+
+    monkeypatch.setattr(recommendations, "SCHEDULED_REQUEST_LIMIT", 3)
+    monkeypatch.setattr("pixiv_novel_sync.sync.utils.cancellable_sleep", lambda *args: None)
+    calls = []
+
+    def search_novel(**kwargs):
+        calls.append(kwargs["word"])
+        if len(calls) == 2:
+            raise RuntimeError("network timeout")
+        return SimpleNamespace(novels=[SimpleNamespace(id=1, text_length=6000, title="阅读")], next_url=None)
+
+    with Database(tmp_path / "rec.db") as db:
+        db.init_schema()
+        profile_id = db.create_preference_profile({"name": "默认", "is_default": True})
+        api = SimpleNamespace(search_novel=search_novel, parse_qs=lambda url: None)
+        service = RecommendationService(db, make_settings(tmp_path), api=api)
+        result = service.run(
+            search_plan={"queries": ["校园", "冒险", "音乐"]},
+            scheduled_inventory={"profile_id": profile_id, "backlog": 0, "expired_items": 0},
+        )["stats"]
+        assert calls == ["校园", "冒险", "冒险"]
+        assert result["network_requests"] == 3
+        assert result["searched"] == 2
+        assert result["budget_exhausted"] is True
+        assert result["saved"] == len(db.list_recommendation_items()) == 1
+
+
+def test_scheduled_deadline_checked_during_page_delay_and_cancellation_wins(tmp_path, monkeypatch):
+    from pixiv_novel_sync import recommendations
+
+    with Database(tmp_path / "rec.db") as db:
+        db.init_schema()
+        profile_id = db.create_preference_profile({"name": "默认", "is_default": True})
+        scheduled = {"profile_id": profile_id, "backlog": 0, "expired_items": 0}
+        clock = SimpleNamespace(now=0, cancelled=False)
+        monkeypatch.setattr(recommendations, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        api = SimpleNamespace(search_novel=lambda **kwargs: pytest.fail("过期后不应发起网络请求"))
+        service = RecommendationService(db, make_settings(tmp_path), api=api, stop_requested=lambda: clock.cancelled)
+
+        def delay(*, stop_requested):
+            clock.now += recommendations.SCHEDULED_RUNTIME_SECONDS
+            if stop_requested():
+                raise InterruptedError("cancelled")
+            pytest.fail("达到预算后应中断限速等待")
+
+        monkeypatch.setattr(service.rate_limiter, "wait", delay)
+        result = service.run(search_plan={"queries": ["校园"]}, scheduled_inventory=scheduled)["stats"]
+        assert result["budget_exhausted"] and result["network_requests"] == 0
+        clock.cancelled = True
+        with pytest.raises(InterruptedError):
+            service.run(search_plan={"queries": ["校园"]}, scheduled_inventory=scheduled)
+
+
+@pytest.mark.parametrize("change", ["mute", "profile"])
+def test_recommendation_does_not_publish_over_concurrent_preferences(tmp_path, change):
+    with Database(tmp_path / "rec.db") as db:
+        db.init_schema()
+        profile_id = db.create_preference_profile({"name": "默认", "is_default": True})
+        novel = SimpleNamespace(id=1, text_length=6000, title="阅读", tags=["校园"])
+        api = SimpleNamespace(search_novel=lambda **kwargs: SimpleNamespace(novels=[novel], next_url=None),
+                              parse_qs=lambda url: None)
+        service = RecommendationService(db, make_settings(tmp_path), api=api)
+
+        def change_before_publish():
+            if change == "mute":
+                db.create_recommendation_mute("tag", "校园")
+            else:
+                db.update_preference_profile(profile_id, {"name": "已修改"})
+            return True
+
+        with pytest.raises(RuntimeError, match="已改变"):
+            service.run(search_plan={"queries": ["校园"]}, claim_finalization=change_before_publish)
+        assert db.list_recommendation_items() == []
+        assert db.list_recommendation_runs()[0]["status"] == "failed"
 
 
 def test_run_progress_callback_can_cancel(tmp_path: Path):

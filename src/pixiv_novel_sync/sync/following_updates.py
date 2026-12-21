@@ -30,6 +30,29 @@ def _next_offset(next_url, offset, restrict):
     return following
 
 
+def _checkpoint(db, key, state, checkpoint, stats, scope):
+    previous = state.get("offset", 0)
+    if previous > checkpoint["offset"]:
+        db.update_watermark(key, {**state, "recovery": checkpoint})
+        stats[f"feed_{scope}_recovery_offset"] = checkpoint["offset"]
+    else:
+        db.update_watermark(key, checkpoint)
+        stats.pop(f"feed_{scope}_recovery_offset", None)
+    stats[f"feed_{scope}_offset"] = max(previous, checkpoint["offset"])
+
+
+def _resume_target(checkpoint, ids, offset, next_offset):
+    head = checkpoint.get("scan_head", [])
+    overlap = next((identity for identity in head if identity in ids), None)
+    if overlap is None or not checkpoint.get("anchor_ids"):
+        return None
+    shift = offset + ids.index(overlap) - head.index(overlap)
+    target = checkpoint.get("anchor_offset", 0) + shift
+    if next_offset < target <= 2**31 - 1:
+        return target
+    return None
+
+
 def sync_updates(service, progress_callback=None):
     def check_cancel():
         if service.stop_requested and service.stop_requested():
@@ -44,7 +67,8 @@ def sync_updates(service, progress_callback=None):
         stats["aborted_reason"] = ",".join(sorted(failures))
 
     owner = service.settings.pixiv.user_id
-    stats = {"novels": 0, "skipped": 0, "failed": 0, "feed_pages": 0, "following_snapshot_used": True}
+    stats = {"novels": 0, "skipped": 0, "failed": 0, "feed_pages": 0, "feed_history_pages": 0,
+             "following_snapshot_used": True}
     failures = set()
     members = {}
     failed_membership_refresh = False
@@ -55,6 +79,8 @@ def sync_updates(service, progress_callback=None):
             stats["following_snapshot_used"] = False
             refreshed = service.sync_following_list(progress_callback, restrict)
             if refreshed.get("incomplete"):
+                if refreshed.get("aborted_reason") in ("auth_failed", "rate_limited"):
+                    return {**stats, "incomplete": True, "aborted_reason": refreshed["aborted_reason"]}
                 incomplete("following_snapshot_unavailable")
                 continue
             users = read_following_snapshot(service.db, owner, restrict)
@@ -71,16 +97,22 @@ def sync_updates(service, progress_callback=None):
             continue
         state = service.db.get_watermark(key) or {}
         previous_head = set(state.get("head_ids", []))
-        scan_head = state.get("scan_head", [])
+        resume = state.get("recovery") or state
+        history_after = None if previous_head or state.get("offset") else 0
         offset = 0
         current_head = None
         resume_expected = None
+        checkpoint = None
         refreshed_members = False
         page_limit = min(20, max(3, int(settings.max_pages_per_run or 6)))
-        for page in range(page_limit):
+        page = 0
+        while page < page_limit:
             check_cancel()
+            if page:
+                wait(settings.delay_seconds_between_pages)
+            page += 1
             if progress_callback:
-                progress_callback("phase", {"phase": f"关注新作：{restrict} 第 {page + 1} 页"})
+                progress_callback("phase", {"phase": f"关注新作：{restrict} 第 {page} 页"})
             try:
                 response = service.api.novel_follow(restrict=restrict, offset=offset)
             except InterruptedError:
@@ -113,11 +145,24 @@ def sync_updates(service, progress_callback=None):
             if current_head is None:
                 current_head = identifiers
             if resume_expected and not resume_expected.intersection(identifiers):
+                earlier = resume.get("previous_anchor")
+                if earlier and earlier["anchor_offset"] < resume["anchor_offset"]:
+                    checkpoint = {**earlier, "scan_head": resume["scan_head"]}
+                _checkpoint(service.db, key, state, checkpoint, stats, restrict)
+                stats["feed_anchor_resets"] = stats.get("feed_anchor_resets", 0) + 1
+                stats[f"feed_{restrict}_reset_reason"] = "anchor_mismatch"
                 stats.update(incomplete=True, rotation_pending=True, feed_backlog=True)
                 break
+            if resume_expected:
+                stats["feed_resumed"] = stats.get("feed_resumed", 0) + 1
+            if resume.get("anchor_ids") and set(resume["anchor_ids"]).intersection(identifiers):
+                history_after = offset + max(0, state.get("anchor_offset", 0) - resume["anchor_offset"])
+                resume = {}
             resume_expected = None
             if set(author_ids).difference(all_members) and not refreshed_members:
                 refreshed = service.sync_following_list(progress_callback, restrict)
+                if refreshed.get("aborted_reason") in ("auth_failed", "rate_limited"):
+                    return {**stats, "incomplete": True, "aborted_reason": refreshed["aborted_reason"]}
                 refreshed_members = True
                 stats["following_snapshot_used"] = False
                 users = read_following_snapshot(service.db, owner, restrict)
@@ -144,24 +189,30 @@ def sync_updates(service, progress_callback=None):
             except (KeyError, TypeError, ValueError):
                 incomplete("invalid_feed_cursor")
                 break
+            if identifiers and history_after is not None and offset > history_after:
+                stats["feed_history_pages"] += 1
             if next_offset is None or previous_head.intersection(identifiers):
-                service.db.update_watermark(key, {"head_ids": current_head,
-                    "completed_at": datetime.now(timezone.utc).isoformat()})
+                completed_at = datetime.now(timezone.utc).isoformat()
+                service.db.update_watermark(key, {"head_ids": current_head, "completed_at": completed_at})
+                stats[f"feed_{restrict}_completed_at"] = completed_at
+                stats.pop(f"feed_{restrict}_recovery_offset", None)
+                stats.pop(f"feed_{restrict}_offset", None)
                 break
-            overlap = next((identity for identity in scan_head if identity in identifiers), None)
+            prior = checkpoint
             checkpoint = {"head_ids": list(previous_head), "offset": next_offset,
                           "completed_at": state.get("completed_at"),
                           "scan_head": current_head, "anchor_ids": identifiers, "anchor_offset": offset}
-            service.db.update_watermark(key, checkpoint)
-            if overlap is not None and state.get("offset") and state.get("anchor_ids"):
-                shift = offset + identifiers.index(overlap) - scan_head.index(overlap)
-                resume_offset = state.get("anchor_offset", 0) + shift
-                if resume_offset > next_offset and page + 1 < page_limit:
-                    next_offset = resume_offset
-                    resume_expected = set(state["anchor_ids"])
-                scan_head = []
+            if prior and prior["offset"] == offset:
+                checkpoint["previous_anchor"] = {field: prior[field] for field in ("anchor_ids", "anchor_offset", "offset")}
+            resume_offset = _resume_target(resume, identifiers, offset, next_offset)
+            if resume_offset is not None and page < page_limit:
+                next_offset = resume_offset
+                resume_expected = set(resume["anchor_ids"])
+                if page + 1 == page_limit and page_limit < 20:
+                    page_limit += 1
+            elif next_offset >= resume.get("offset", 0) or page == page_limit:
+                _checkpoint(service.db, key, state, checkpoint, stats, restrict)
             offset = next_offset
-            wait(settings.delay_seconds_between_pages)
         else:
             stats.update(incomplete=True, rotation_pending=True, feed_backlog=True)
     budget = max(1, int(settings.max_items_per_run or 60))

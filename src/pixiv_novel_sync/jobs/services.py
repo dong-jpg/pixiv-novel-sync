@@ -13,6 +13,7 @@ from pixiv_novel_sync.storage_db import Database, prepare_schema
 from pixiv_novel_sync.storage_files import FileStorage
 from pixiv_novel_sync.sync.author_history import AuthorHistoryCursor
 from pixiv_novel_sync.sync.pages import as_object, field, read_list_page
+from pixiv_novel_sync.sync.series_inventory import KNOWN_DELETED_SERIES_RECHECK_DAYS
 from pixiv_novel_sync.sync.utils import apply_pixiv_retry_patch, next_user_page_query, response_is_pixiv_error_page, response_is_rate_limited
 from pixiv_novel_sync.sync_engine import (
     BookmarkNovelSyncService,
@@ -57,9 +58,6 @@ USER_BACKUP_FAILURE_MIN_SAMPLE = 10
 USER_BACKUP_MAX_FAILED_NOVELS = 10
 USER_BACKUP_MAX_FAILURE_RATIO = 0.2
 
-# 已确认 deleted 的系列多久复查一次（天）。与小说侧 KNOWN_DELETED_RECHECK_DAYS
-# 同语义——降频而非永久跳过：作者可能重新上传或恢复系列。
-KNOWN_DELETED_SERIES_RECHECK_DAYS = 7
 SERIES_STATUS_BATCH_SIZE = 300
 
 # 手动作者备份每 7 天允许全部重抓一次；定时备份始终只补缺失归档。
@@ -88,12 +86,22 @@ class JobReporter:
     def add_log(self, level: str, message: str) -> None:
         if self.manager is None or not self.job_id or not hasattr(self.manager, "add_log"):
             return
-        self.manager.add_log(self.job_id, level, message)
+        try:
+            self.manager.add_log(self.job_id, level, message)
+        except InterruptedError:
+            raise
+        except Exception as error:
+            logger.warning("任务日志写入失败 (%s)", type(error).__name__)
 
     def update_progress(self, **kwargs: Any) -> None:
         if self.manager is None or not self.job_id or not hasattr(self.manager, "update_progress"):
             return
-        self.manager.update_progress(self.job_id, **kwargs)
+        try:
+            self.manager.update_progress(self.job_id, **kwargs)
+        except InterruptedError:
+            raise
+        except Exception as error:
+            logger.warning("任务进度写入失败 (%s)", type(error).__name__)
 
 
 StopRequested = Callable[[], bool]
@@ -293,8 +301,8 @@ def run_user_backup_task(
                 if seen_page_ids.intersection(page_ids):
                     raise ValueError("作者列表跨页重复")
                 seen_page_ids.update(page_ids)
-                if history is not None:
-                    history.verify(page_offset, page_ids, following_offset)
+                if history is not None and page_offset != history.offset:
+                    raise ValueError("作者列表偏移量与备份进度不符")
             except (AttributeError, KeyError, TypeError, ValueError):
                 total_failed_page = True
                 break
@@ -344,6 +352,7 @@ def run_user_backup_task(
                         settings.sync.write_raw_text,
                         source_type="user_backup",
                         source_key=str(user_id),
+                        refresh_body=full_refresh or recheck,
                     )
                 except InterruptedError:
                     raise
@@ -543,7 +552,7 @@ def run_novel_status_task(
     *,
     claim_finalization: ClaimFinalization | None = None,
 ) -> dict[str, Any]:
-    batch_size = _resolve_novel_status_batch_size(settings)
+    batch_size = NOVEL_STATUS_BATCH_SIZE
     # 本轮起始时间用于统计「还剩多少篇没轮到」，与 SQLite CURRENT_TIMESTAMP 同格式
     started_at = _db_utc_now()
     deferred: set[int] = set()
@@ -614,7 +623,7 @@ def run_series_status_task(
             rows = db.conn.execute(
                 "SELECT series_id FROM series "
                 "WHERE status IN ('deleted', 'suspended') "
-                "AND datetime(last_checked_at) >= datetime(?)",
+                "AND datetime(coalesce(last_confirmed_at,last_checked_at)) >= datetime(?)",
                 (cutoff,),
             ).fetchall()
             deferred.update(int(row[0]) for row in rows)
@@ -733,7 +742,6 @@ def run_pending_deletion_detection_task(
 
         stats = dict(result)
         stats.setdefault("stopped", False)
-        _report_log(reporter, "success", f"检测完成: 发现 {stats.get('new_pending', 0)} 条新的待确认记录")
         # 子检测的中止标记嵌在 bookmark / series 子字典里，而任务日志的 partial 判定
         # （webapp.py:_task_log_status_for_stats）只看顶层：不提上来，收藏翻页失败或
         # 追更清单拉不到时这一轮会记成绿色的「成功」。
@@ -742,7 +750,10 @@ def run_pending_deletion_detection_task(
             for name, sub in (("bookmark", stats.get("bookmark")), ("series", stats.get("series")))
             if isinstance(sub, dict)
         ]
-        failed_parts = [name for name, reason, truncated in sub_reasons if reason or truncated]
+        failed_parts = [name for name, reason, truncated in sub_reasons if reason or truncated or stats[name].get('failed')]
+        failures = sum(int(stats[name].get('failed') or 0) for name, _, _ in sub_reasons)
+        if failures:
+            stats['failed'] = failures
         if failed_parts:
             stats["aborted_reason"] = next(
                 (reason for _name, reason, _truncated in sub_reasons if reason), "fetch_failed"
@@ -751,6 +762,8 @@ def run_pending_deletion_detection_task(
                 stats["truncated"] = True
             stats["incomplete"] = True
             _report_log(reporter, "warning", f"检测未完整: {'、'.join(failed_parts)}（{stats['aborted_reason']}）")
+        elif not stats.get('stopped'):
+            _report_log(reporter, "success", f"检测完成: 发现 {stats.get('new_pending', 0)} 条新的待确认记录")
 
         # Phase 3.2: 清理已确认/已恢复的历史记录。pending 记录不在此列——它们必须由
         # 用户手动确认或恢复，没有"宽限期到了就自动确认"这回事（否则待确认列表会静默消失）。
@@ -934,16 +947,6 @@ def _run_status_task(
         db.close()
 
 
-def _resolve_novel_status_batch_size(settings: Any) -> int:
-    """批大小优先读 settings.sync.novel_status_batch_size，缺省用模块常量。"""
-    raw = getattr(getattr(settings, "sync", None), "novel_status_batch_size", None)
-    try:
-        value = int(raw) if raw not in (None, "") else 0
-    except (TypeError, ValueError):
-        value = 0
-    return value if value > 0 else NOVEL_STATUS_BATCH_SIZE
-
-
 def _db_utc_now() -> str:
     """返回与 SQLite CURRENT_TIMESTAMP 同格式的 UTC 时间串，用于比较 last_checked_at。"""
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -1013,6 +1016,13 @@ def _process_status_items(
     consecutive_missing = 0
     aborted_reason: str | None = None
     confirmed_missing = 0
+    unconfirmed: list[tuple[Any, str]] = []
+
+    def publish_missing() -> None:
+        for candidate, verdict in unconfirmed:
+            upsert_status(db, candidate, verdict)
+        unconfirmed.clear()
+
     total = len(items)
 
     _report_progress(reporter, phase=item_label, current=0, total=total)
@@ -1048,7 +1058,13 @@ def _process_status_items(
                 aborted_reason = "auth_failed"
                 stopped = True
                 break
-        upsert_status(db, item, status)
+        known_missing = status in MISSING_STATUSES and already_missing is not None and already_missing(item)
+        if status in MISSING_STATUSES and not known_missing:
+            unconfirmed.append((item, status))
+        else:
+            if status not in MISSING_STATUSES:
+                publish_missing()
+            upsert_status(db, item, status)
         checked_count += 1
         status_counts[status] = status_counts.get(status, 0) + 1
 
@@ -1061,7 +1077,7 @@ def _process_status_items(
         # 结论，不是限流伪装成不存在的证据。只有原本不是 missing 状态的条目突然变成
         # missing，才是需要警惕的信号。见 get_known_missing_novel_ids 的注释。
         if status in MISSING_STATUSES:
-            if already_missing is not None and already_missing(item):
+            if known_missing:
                 confirmed_missing += 1
             else:
                 consecutive_missing += 1
@@ -1099,9 +1115,14 @@ def _process_status_items(
             stopped = True
             break
 
+    if not stopped:
+        publish_missing()
+    elif aborted_reason == 'suspicious_missing_streak':
+        for candidate, _ in unconfirmed:
+            upsert_status(db, candidate, 'unknown')
     if aborted_reason:
         _report_log(reporter, "error", f"{item_label}状态检查提前中止: 已检查 {checked_count} 个")
-    else:
+    elif not stopped:
         _report_log(reporter, "success", f"{item_label}状态检查完成: {checked_count} 个")
     stats: dict[str, Any] = {
         "checked_count": checked_count,
@@ -1114,6 +1135,8 @@ def _process_status_items(
         # 「早就知道没了、这次只是再次确认」的数量。单独暴露出来，避免运维看到
         # status_counts.deleted 很大就以为又出了批量误判。
         stats["confirmed_missing"] = confirmed_missing
+    if unconfirmed:
+        stats['unconfirmed_missing'] = len(unconfirmed)
     if aborted_reason:
         stats["aborted_reason"] = aborted_reason
     return stats

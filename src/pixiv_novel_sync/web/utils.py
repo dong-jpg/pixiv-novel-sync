@@ -69,7 +69,6 @@ def _oauth_task_public_payload(task: Any, mode: str) -> dict[str, Any]:
 def _settings_to_dict(settings: Settings) -> dict[str, Any]:
     return {
         "enabled": settings.sync.enabled,
-        "initial_manual_only": settings.sync.initial_manual_only,
         "download_assets": settings.sync.download_assets,
         "write_markdown": settings.sync.write_markdown,
         "write_raw_text": settings.sync.write_raw_text,
@@ -104,7 +103,6 @@ def _settings_to_dict(settings: Settings) -> dict[str, Any]:
         "auto_sync_following_novels_enabled": settings.sync.auto_sync_following_novels_enabled,
         "auto_sync_following_novels_interval_hours": settings.sync.auto_sync_following_novels_interval_hours,
         "auto_sync_following_novels_cron": settings.sync.auto_sync_following_novels_cron,
-        "auto_sync_following_novels_users_limit": settings.sync.auto_sync_following_novels_users_limit,
         "auto_sync_user_status_enabled": settings.sync.auto_sync_user_status_enabled,
         "auto_sync_user_status_interval_hours": settings.sync.auto_sync_user_status_interval_hours,
         "auto_sync_user_status_cron": settings.sync.auto_sync_user_status_cron,
@@ -248,11 +246,9 @@ def _web_job_spec(task_list: list[str] | None, params: dict[str, Any] | None = N
 
 def _scheduler_job_spec(task_type: str, params: dict[str, Any] | None = None) -> Any:
     from ..jobs.models import JobSource
+    from ..jobs.registry import SCHEDULER_TASK_TYPE_ALIASES
 
-    normalized_task = {
-        "bookmarks": "bookmark",
-        "following_list": "following_users",
-    }.get(task_type, task_type)
+    normalized_task = SCHEDULER_TASK_TYPE_ALIASES.get(task_type, task_type)
     return _job_spec([normalized_task], JobSource.SCHEDULER, params)
 
 
@@ -356,8 +352,7 @@ def cron_runs_per_day(
     if fires == 0:
         return 0.0
     if fires >= _CRON_MAX_FIRES:
-        # 提前收工：按实际覆盖到的时间跨度摊，至少按 1 小时算，避免除出天文数字
-        span_days = max((last_fire - base) / _DAY_SECONDS, 1.0 / 24.0)
+        span_days = max(last_fire - base, 1.0) / _DAY_SECONDS
         return round(fires / span_days, 4)
     return round(fires / float(_CRON_HORIZON_DAYS), 4)
 
@@ -382,8 +377,7 @@ def cron_next_runs(
         if nxt is None:
             return None
         runs.append(float(nxt))
-        # +1 秒推进游标，否则同一时刻会被反复算出来
-        cursor = float(nxt) + 1.0
+        cursor = float(nxt)
     return runs
 
 

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+
+from .sync.utils import recorded_asset_filename
 
 
 MARKER = re.compile(r"\[(uploadedimage|pixivimage):([0-9]{1,20}(?:-[0-9]{1,10})?)\]")
@@ -65,8 +66,8 @@ def safe_image_path(settings, asset):
     stored = Path(asset.get("local_path") or "")
     candidates = [Path.cwd() / stored, root / stored]
     if asset.get("archive_dir") and asset.get("remote_url"):
-        candidates.append(root / asset["archive_dir"] / "assets" / "inline_image"
-                          / Path(urlsplit(asset["remote_url"]).path).name)
+        filename = recorded_asset_filename(asset['remote_url'], stored)
+        candidates.append(root / asset["archive_dir"] / "assets" / "inline_image" / filename)
     for path in candidates:
         try:
             resolved = path.resolve()

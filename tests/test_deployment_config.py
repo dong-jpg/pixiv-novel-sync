@@ -16,6 +16,7 @@ def test_nginx_config_enables_strict_https() -> None:
     )
 
     assert config.count("server_name ${PIXIV_SERVER_NAME};") == 2
+    assert config.count("server_tokens off;") == 2
     assert "listen 80;" in config
     assert "return 301 https://${PIXIV_SERVER_NAME}$request_uri;" in config
     assert "listen 443 ssl;" in config
@@ -30,7 +31,7 @@ def test_nginx_config_enables_strict_https() -> None:
 def test_update_script_reports_public_https_url() -> None:
     script = (ROOT / "update.sh").read_text(encoding="utf-8")
 
-    assert 'PUBLIC_URL="https://pixiv.dongboapp.com"' in script
+    assert 'PUBLIC_URL="https://${PIXIV_SERVER_NAME:-pixiv.dongboapp.com}"' in script
     assert 'echo "访问地址: ${PUBLIC_URL}"' in script
 
 
@@ -41,7 +42,9 @@ def test_deploy_and_update_do_not_install_retired_worker_transport() -> None:
     for name in ("deploy.sh", "update.sh"):
         script = (ROOT / name).read_text(encoding="utf-8")
         assert "remote-worker-location" not in script
-        assert script.index("\nenvsubst ") < script.index("\nsudo nginx -t")
+        assert "bash scripts/install_nginx.sh" in script
+    helper = (ROOT / "scripts/install_nginx.sh").read_text(encoding="utf-8")
+    assert helper.index("\nenvsubst ") < helper.index("\nsudo nginx -t")
 
 
 def test_preflight_body_limit_is_route_specific() -> None:
@@ -92,12 +95,11 @@ def test_ai_javascript_cache_policy_matches_only_seven_shipped_assets() -> None:
         assert expression.search(path) is None
 
 
-def test_ai_javascript_cache_policy_is_private_and_preserves_hsts_and_proxy_trust() -> None:
+def test_ai_javascript_preserves_app_cache_policy_and_server_headers() -> None:
     _, body = _ai_javascript_location()
-    assert 'proxy_hide_header Cache-Control;' in body
-    assert 'add_header Cache-Control "private, no-store, no-cache, max-age=0, must-revalidate" always;' in body
-    # A location's own add_header suppresses inherited headers on supported Nginx versions.
-    assert 'add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;' in body
+    assert 'proxy_hide_header Cache-Control' not in body
+    assert 'add_header' not in body
+    assert 'add_header Strict-Transport-Security' in (ROOT / 'config/nginx/pixiv-novel-sync.conf').read_text(encoding='utf-8')
     for directive in (
         "proxy_pass http://127.0.0.1:5011;", "proxy_set_header Host $host;",
         "proxy_set_header X-Real-IP $remote_addr;", "proxy_set_header X-Forwarded-For $remote_addr;",
@@ -110,22 +112,26 @@ def test_ai_javascript_cache_policy_is_private_and_preserves_hsts_and_proxy_trus
 
 @pytest.mark.parametrize("initial_env", [
     "example", "empty", "restored", "restored-missing",
-    "restored-missing-no-final-newline",
+    "restored-missing-no-final-newline", "live",
 ])
 def test_deploy_environment_secure_defaults_execute_in_isolation(tmp_path, initial_env):
     if initial_env != "empty":
         shutil.copyfile(ROOT / ".env.example", tmp_path / ".env.example")
     restored = "PIXIV_REFRESH_TOKEN=keep-me\nPIXIV_COOKIE_SECURE=\nDASHBOARD_TRUST_PROXY=false\n"
-    if initial_env.startswith("restored"):
+    if initial_env.startswith("restored") or initial_env == 'live':
         if initial_env.startswith("restored-missing"):
             restored = "PIXIV_REFRESH_TOKEN=keep-me\n"
         if initial_env == "restored-missing-no-final-newline":
             restored = restored.rstrip("\n")
-        (tmp_path / ".env.bak").write_text(restored, encoding="utf-8")
+        backup = tmp_path / ".backup" / "snapshot"
+        backup.mkdir(parents=True)
+        (backup / ".env").write_text(restored, encoding="utf-8")
+        if initial_env == 'live':
+            (tmp_path / '.env').write_text('PIXIV_REFRESH_TOKEN=live\n', encoding='utf-8')
 
     # Execute only the real environment setup block, never deployment operations.
     script = (ROOT / "deploy.sh").read_text(encoding="utf-8")
-    start = script.index('if [ -f ".env.bak" ]; then')
+    start = script.index("# 5. 恢复或创建配置文件")
     end = script.index("chmod 0600 .env", start) + len("chmod 0600 .env")
     bash = shutil.which("bash")
     if os.name == "nt":
@@ -137,7 +143,8 @@ def test_deploy_environment_secure_defaults_execute_in_isolation(tmp_path, initi
         pytest.skip("Bash is required to execute deployment configuration")
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-e", "-c", script[start:end]],
-        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        cwd=tmp_path, env={**os.environ, "BACKUP_DIR": ".backup/snapshot"},
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert result.returncode == 0, result.stderr
     actual = (tmp_path / ".env").read_text(encoding="utf-8")
@@ -147,6 +154,8 @@ def test_deploy_environment_secure_defaults_execute_in_isolation(tmp_path, initi
     )
     if initial_env.startswith("restored"):
         assert values["PIXIV_REFRESH_TOKEN"] == "keep-me"
+    if initial_env == 'live':
+        assert values['PIXIV_REFRESH_TOKEN'] == 'live'
     if initial_env == "restored":
         assert actual == restored
     else:

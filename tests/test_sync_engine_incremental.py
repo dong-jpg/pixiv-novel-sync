@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from pixivpy3 import PixivError
 
 from pixiv_novel_sync.models import NovelRecord, NovelTextRecord, UserRecord
+from pixiv_novel_sync.pixiv_fetch import _stable_meta_for_hash
 from pixiv_novel_sync.storage_db import Database
 import pytest
 
@@ -135,7 +136,7 @@ def test_unchanged_novel_skips_text_db_writes_and_repairs_missing_assets(tmp_pat
     db.init_schema()
     novel = _Novel()
     body = normalize_text("body")
-    meta_plain = sync_engine._stable_meta_for_hash(_to_plain(novel))
+    meta_plain = _stable_meta_for_hash(_to_plain(novel))
     db.upsert_user(UserRecord(user_id=1, name="author", account="acc", raw_json="{}"))
     db.upsert_novel(
         NovelRecord(
@@ -217,7 +218,7 @@ def test_local_dto_keeps_raw_archive_hash_sources_and_file_before_database_order
         assert result["novels"] == 1
         row = db.conn.execute("SELECT raw_json,meta_hash,restrict_value FROM novels WHERE novel_id=100").fetchone()
         assert row["raw_json"] == stable_json_dumps(expected_raw)
-        assert row["meta_hash"] == sha256_text(stable_json_dumps(sync_engine._stable_meta_for_hash(expected_raw)))
+        assert row["meta_hash"] == sha256_text(stable_json_dumps(_stable_meta_for_hash(expected_raw)))
         assert row["restrict_value"] == "private"
         archive = next(text for path, text in storage.text_writes if path.name == "meta.json")
         assert json.loads(archive) == expected_raw
@@ -267,12 +268,7 @@ def test_failed_or_cancelled_fetch_cannot_overwrite_an_existing_archive(tmp_path
         else:
             assert service._sync_novel(_Novel(), "public", False, True, True, "bookmark_public")["failed"] == 1
         assert storage.text_writes == initial_writes
-        # 归档内容字段不得被失败改动；fetch_fail_* 是新增的失败退避列，
-        # 普通失败累加计数属预期行为，从「覆写归档」断言中排除。
         after = dict(db.conn.execute("SELECT * FROM novels WHERE novel_id=100").fetchone())
-        for key in ("fetch_fail_count", "fetch_fail_until"):
-            after.pop(key, None)
-            original.pop(key, None)
         assert after == original
         assert db.conn.execute("SELECT text_raw FROM novel_texts WHERE novel_id=100").fetchone()[0] == "body\n"
     finally:
@@ -321,7 +317,9 @@ def test_sync_uses_cancellable_sleep_for_item_delay(tmp_path: Path, monkeypatch)
 
 
 def test_sync_engine_sleep_calls_are_routed_through_cancellable_helper() -> None:
-    source = Path(sync_engine.__file__).read_text(encoding="utf-8")
+    from pixiv_novel_sync.sync import following_rotation, subscribed_series
+    source = '\n'.join(Path(module.__file__).read_text(encoding='utf-8')
+                       for module in (sync_engine, following_rotation, subscribed_series))
     raw_sleep_lines = [
         line.strip()
         for line in source.splitlines()
@@ -419,7 +417,6 @@ def test_sync_subscribed_series_propagates_interrupted_error(tmp_path: Path, mon
     )
     # 让本地判定为"未完整"，从而进入章节同步而非跳过
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: False)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
 
     try:
         with pytest.raises(InterruptedError, match="Task stopped by user"):
@@ -631,7 +628,7 @@ def test_sync_subscribed_series_treats_deleted_series_as_conclusion_not_failure(
 
 
 def test_sync_subscribed_series_still_aborts_on_rate_limited_error(tmp_path: Path) -> None:
-    """限流文案必须仍然计入连续失败并触发熔断——放宽不能放过真风控。"""
+    """明确限流在第一次响应时中止，不消耗后续系列请求。"""
 
     class _RateLimitedApi:
         def __init__(self) -> None:
@@ -656,7 +653,7 @@ def test_sync_subscribed_series_still_aborts_on_rate_limited_error(tmp_path: Pat
     finally:
         db.close()
 
-    assert api.calls == 5
+    assert api.calls == 1
     assert stats["aborted_reason"] == "rate_limited"
     assert stats["incomplete"] is True
     assert stats.get("series_deleted") is None
@@ -763,7 +760,6 @@ def test_sync_subscribed_series_completes_without_abort_markers(tmp_path: Path, 
     db.init_schema()
     _seed_subscribed_series(db, 2, start=1300)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     service = BookmarkNovelSyncService(_SeriesApi(), db, _Storage(), settings)
 
     try:
@@ -778,8 +774,8 @@ def test_sync_subscribed_series_completes_without_abort_markers(tmp_path: Path, 
     assert stats["series_remaining"] == 0
 
 
-def test_sync_subscribed_series_marks_truncated_when_page_limit_reached(tmp_path: Path, monkeypatch) -> None:
-    """max_pages_per_run 截断长系列时，stats 必须体现"本轮未取完"。"""
+def test_sync_subscribed_series_marks_rotation_when_page_limit_reached(tmp_path: Path, monkeypatch) -> None:
+    """已保存且可继续的系列分页属于正常轮转，异常续页仍保留截断标记。"""
 
     class _PagedSeriesApi:
         def __init__(self) -> None:
@@ -807,7 +803,6 @@ def test_sync_subscribed_series_marks_truncated_when_page_limit_reached(tmp_path
     db.init_schema()
     _seed_subscribed_series(db, 1, start=11471205)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     api = _PagedSeriesApi()
     service = BookmarkNovelSyncService(api, db, _Storage(), settings)
 
@@ -817,8 +812,9 @@ def test_sync_subscribed_series_marks_truncated_when_page_limit_reached(tmp_path
         db.close()
 
     assert api.calls == 2  # 首页 + 1 次翻页后触顶
-    assert stats["truncated"] is True
-    assert stats["truncated_series"] == 1
+    assert stats["rotation_pending"] is True
+    assert stats["series_pages_pending"] == 1
+    assert not stats.get("truncated")
     assert stats["incomplete"] is True
     assert "aborted_reason" not in stats  # 截断不是风控中止
 
@@ -1070,7 +1066,6 @@ def test_sync_subscribed_series_counts_content_unavailable_separately(
     db.init_schema()
     _seed_subscribed_series(db, 1, start=1400)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: False)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     service = BookmarkNovelSyncService(_SeriesApi(), db, _Storage(), settings)
 
     try:
@@ -1707,7 +1702,6 @@ def test_series_pagination_walks_past_generic_cap(tmp_path: Path, monkeypatch) -
     db.init_schema()
     _seed_subscribed_series(db, 1, start=11471205)
     monkeypatch.setattr(db, "novel_archive_complete", lambda *a, **k: True)
-    monkeypatch.setattr(db, "count_series_complete_novels", lambda *a, **k: 0)
     api = _PagedSeriesApi()
     service = BookmarkNovelSyncService(api, db, _Storage(), settings)
 
@@ -1717,7 +1711,8 @@ def test_series_pagination_walks_past_generic_cap(tmp_path: Path, monkeypatch) -
         db.close()
 
     assert api.calls == 5  # 首页 + 4 次翻页，而不是停在 max_pages_per_run=2
-    assert stats["truncated_series"] == 1  # 这个 fake 永远有 next_url，触顶仍要暴露
+    assert stats["series_pages_pending"] == 1
+    assert stats["incomplete"] and stats["rotation_pending"]
 
 
 def test_series_pagination_source_uses_dedicated_resolver() -> None:
@@ -1740,9 +1735,9 @@ def test_every_incomplete_marker_declares_why() -> None:
     源码断言而不是行为断言：这是个"新增代码时别忘了"的约束，只有 grep 才拦得住
     下一个补 incomplete 的人。
     """
-    from pixiv_novel_sync.sync import subscribed_series
-    source = (Path(sync_engine.__file__).read_text(encoding="utf-8") + '\n' +
-              Path(subscribed_series.__file__).read_text(encoding="utf-8")).splitlines()
+    from pixiv_novel_sync.sync import following_rotation, subscribed_series
+    source = '\n'.join(Path(module.__file__).read_text(encoding='utf-8')
+                       for module in (sync_engine, following_rotation, subscribed_series)).splitlines()
 
     marker_lines = [i for i, line in enumerate(source) if 'stats["incomplete"] = True' in line]
     assert len(marker_lines) >= 10, "incomplete 站点数量骤降，断言该更新了"
@@ -1777,7 +1772,8 @@ def test_user_backup_incomplete_marker_declares_why() -> None:
             raise AssertionError(f"jobs/services.py 第 {index + 1} 行只置了 incomplete")
 
 
-def test_sync_following_novels_cancellation_saves_watermark(tmp_path: Path) -> None:
+@pytest.mark.parametrize('users_limit', [0, 2])
+def test_sync_following_novels_cancellation_saves_watermark(tmp_path: Path, users_limit: int) -> None:
     """T1-04：第 2 个作者处被取消，第 1 个作者的轮转时间戳必须已落水位。
 
     回归：旧代码 _save_watermark 只在正常收尾时调用，取消/异常直接丢掉整轮进度，
@@ -1794,11 +1790,24 @@ def test_sync_following_novels_cancellation_saves_watermark(tmp_path: Path) -> N
 
     service = BookmarkNovelSyncService(api, db, _Storage(), settings)
     with pytest.raises(InterruptedError):
-        service.sync_following_novels(users_limit=2, progress_callback=progress_callback)
+        service.sync_following_novels(users_limit=users_limit, progress_callback=progress_callback)
 
     assert db.watermark_updates, "取消时水位必须落盘"
     last = db.watermark_updates[-1]
     assert "1" in last["user_last_synced"]
+    assert "2" not in last["user_last_synced"]
+    assert last['user_fail_streak'] == {}
+
+
+def test_following_rotation_writes_one_checkpoint_per_run(tmp_path):
+    settings = _settings(tmp_path)
+    settings.pixiv.user_id = 1
+    db = _RotationFakeDb()
+    service = BookmarkNovelSyncService(_EightAuthorsApi([1, 2]), db, _Storage(), settings)
+    service.sync_following_novels(users_limit=2)
+    checkpoints = [entry for entry in db.watermark_updates if 'user_last_synced' in entry]
+    assert len(checkpoints) == 1
+    assert set(checkpoints[0]['user_last_synced']) == {'1', '2'}
 
 
 
@@ -2039,6 +2048,9 @@ def test_sync_novel_failure_records_cooldown(tmp_path: Path) -> None:
         service._sync_novel(_Novel(), "public", False, True, True, "bookmark_public")
     assert db.novel_in_fetch_cooldown(100) is True
     row = db.conn.execute(
-        "SELECT fetch_fail_count FROM novels WHERE novel_id = 100"
+        "SELECT failures FROM novel_fetch_attempts WHERE novel_id = 100"
     ).fetchone()
     assert row[0] == 3
+    db.clear_novel_fetch_failures(100)
+    assert not db.novel_in_fetch_cooldown(100)
+    db.close()

@@ -188,6 +188,18 @@ def test_execute_task_passes_finalization_claim_to_bookmark(monkeypatch):
     assert observed == [claim_finalization]
 
 
+def test_progress_reporting_failure_does_not_abort_sync(caplog):
+    def broken(*args, **kwargs):
+        raise OSError('sensitive detail')
+
+    manager = SimpleNamespace(add_log=broken, update_progress=broken)
+    report = _build_progress_callback(manager, 'job')
+    report('page', {'page': 3})
+    report('phase', {'phase': '检查'})
+    assert '任务日志写入失败' in caplog.text and '任务进度写入失败' in caplog.text
+    assert 'sensitive detail' not in caplog.text
+
+
 def test_direct_sync_progress_callback_ignores_missing_manager_methods():
     callback = _build_progress_callback(object(), "job-1")
 
@@ -214,10 +226,11 @@ def test_direct_sync_progress_callback_calls_manager_methods_when_available():
     assert callback is not None
 
     callback("page", {"page": 1})
+    callback("rate_limit", {"seconds": 30})
     callback("phase", {"phase": "测试"})
     callback("user_start", {"current": 1, "total": 2, "author": "作者"})
 
-    assert logs == [("job-1", "info", "正在获取第 1 页...")]
+    assert logs == [("job-1", "info", "正在获取第 1 页..."), ("job-1", "info", "等待 30 秒")]
     assert updates == [
         ("job-1", {"phase": "测试", "message": "测试"}),
         ("job-1", {"phase": "同步用户小说", "current": 1, "total": 2, "author": "作者"}),
@@ -277,7 +290,7 @@ def test_direct_sync_keeps_stats_when_catalog_rebuild_fails(
 
     result = execute_task("following_novels", settings)
 
-    assert result == {"novels": 2}
+    assert result == {"novels": 1, "feed_pages": 2}
     assert created["db"].rebuild_catalog_calls == 1
     assert "救援目录刷新失败: catalog boom" in caplog.text
 
@@ -291,7 +304,7 @@ def test_direct_sync_propagates_business_failure_without_rebuild(
     def fail_sync(self, **kwargs):
         raise error
 
-    monkeypatch.setattr(fake_service, "sync_following_novels", fail_sync)
+    monkeypatch.setattr(fake_service, "sync_following_updates", fail_sync)
 
     with pytest.raises(type(error), match=str(error)):
         execute_task("following_novels", settings)
@@ -323,7 +336,7 @@ def test_direct_sync_skips_rebuild_when_cancelled_after_service_returns(
         manager.cancelled = True
         return {"novels": 2}
 
-    monkeypatch.setattr(fake_service, "sync_following_novels", sync_then_cancel)
+    monkeypatch.setattr(fake_service, "sync_following_updates", sync_then_cancel)
 
     with pytest.raises(InterruptedError, match="Task stopped by user"):
         execute_task("following_novels", settings, {"manager": manager, "job_id": "job-1"})
@@ -946,7 +959,8 @@ def test_recommendation_job_keeps_results_and_reports_partial_search(tmp_path, m
     from pixiv_novel_sync.jobs.runner import JobRunner
     from pixiv_novel_sync.webapp import _prune_stats_for_log, _task_log_status_for_stats
 
-    result = {"run_id": 17, "stats": {"saved": 89, **signals}}
+    metrics = dict(series_cache_hits=2, network_requests=8, search_ms=350, series_ms=120, score_ms=4, publish_ms=3)
+    result = {"run_id": 17, "stats": {"saved": 89, **metrics, **signals}}
 
     class FakeService:
         def __init__(self, db, settings):
@@ -965,6 +979,7 @@ def test_recommendation_job_keeps_results_and_reports_partial_search(tmp_path, m
     assert state.error is None
     stats = _prune_stats_for_log(state.stats)
     assert stats["run_id"] == 17
+    assert {key: stats[key] for key in metrics} == metrics
     assert stats["stats"] == result["stats"]
     assert _task_log_status_for_stats(stats) == ("partial" if signals else "succeeded")
     assert set(result) == {"run_id", "stats"}
@@ -1144,6 +1159,9 @@ def test_preference_analyze_passes_job_cancel_callback_to_keyword_cleaning(
     class FakeAI:
         def __init__(self, path):
             pass
+
+        def keyword_clean_signature(self):
+            return "test-agent"
 
         def clean_keywords(self, *args, **kwargs):
             is_cancelled = kwargs.get("is_cancelled")

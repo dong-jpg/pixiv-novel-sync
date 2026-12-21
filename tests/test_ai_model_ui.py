@@ -121,6 +121,9 @@ def test_pool_editor_exposes_references_candidate_limit_and_provider_search():
         "provider_id",
     ):
         assert text in TEMPLATE
+    assert "window.AISettings.poolRoute(root, modelPools.value)" in PAGE_TEMPLATE
+    assert "seenPools" not in PAGE_TEMPLATE
+    assert "window.AISettings.poolProviderSummary" in PAGE_TEMPLATE
 
 
 def test_logs_template_contains_attempts_budget_and_continue_endpoint():
@@ -244,10 +247,10 @@ def test_models_workspace_moves_one_catalogue_and_preserves_old_paths():
     assert "route-group" not in PAGE_TEMPLATE, "Do not rename integer model-pool API identities"
 
 
-def test_shared_picker_scripts_are_unversioned_and_precede_the_real_setup():
+def test_shared_picker_scripts_are_versioned_and_precede_the_real_setup():
     controls = Path("src/pixiv_novel_sync/templates/dashboard_ai_controls.html").read_text(encoding="utf-8")
     assert controls.index("ai_settings.js") < controls.index("ai_picker.js")
-    assert "?v=" not in controls
+    assert controls.count('.js?v=') == 2
     assert PAGE_TEMPLATE.index("include 'dashboard_ai_controls.html'") < PAGE_TEMPLATE.index("ai_provider_onboarding.js") < PAGE_TEMPLATE.index("initVueApp({")
     picker = Path("src/pixiv_novel_sync/static/js/ai_picker.js").read_text(encoding="utf-8")
     assert "v-html" not in picker and "autofocus" not in picker

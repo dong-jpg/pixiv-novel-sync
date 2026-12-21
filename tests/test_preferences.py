@@ -121,6 +121,32 @@ def test_build_profile_negative_tags_empty_without_mutes(tmp_path: Path):
     db.close()
 
 
+def test_two_character_words_are_counted_once_per_occurrence(tmp_path):
+    with Database(tmp_path / "prefs.db") as db:
+        words = PreferenceAnalyzer(db)._tokenize("冒险 冒险 爱冒险")
+        assert words.count("冒险") == 3
+
+
+def test_removing_mute_retains_manually_excluded_tags_and_keywords(tmp_path):
+    from pixiv_novel_sync.jobs.tasks import _merge_saved_negative_preferences
+
+    with Database(tmp_path / "prefs.db") as db:
+        db.init_schema()
+        manual_id = db.create_recommendation_mute("tag", "手动")
+        automatic_id = db.create_recommendation_mute("tag", "自动")
+        original = {"negative_preferences": {"excluded_tags": ["手动"], "excluded_keywords": ["冒险"]}}
+        profile = PreferenceAnalyzer(db).build_profile({"novel_count": 0, "total_chars": 0})
+        merged = _merge_saved_negative_preferences(profile, original)
+        assert merged["negative_preferences"]["mute_derived_tags"] == ["自动"]
+        profile_id = db.create_preference_profile({"name": "个人", "profile": merged, "is_default": True})
+        db.delete_recommendation_mute(manual_id)
+        db.delete_recommendation_mute(automatic_id)
+        negative = db.get_preference_profile(profile_id)["profile"]["negative_preferences"]
+        assert negative["excluded_tags"] == ["手动"]
+        assert negative["excluded_keywords"] == ["冒险"]
+        assert negative["mute_derived_tags"] == []
+
+
 def _make_feedback_app(tmp_path: Path):
     from flask import Flask
     from pixiv_novel_sync.preference_web import register_preference_routes
@@ -288,3 +314,20 @@ def test_feedback_accepts_allowed_enum_values(tmp_path: Path):
     assert db.get_recommendation_item(item_id)["status"] == "dismissed"
     assert db.conn.execute("SELECT feedback_type FROM recommendation_feedback").fetchone()[0] == "dismissed"
     db.close()
+
+
+def test_feedback_rolls_back_if_item_status_cannot_be_updated(tmp_path, monkeypatch):
+    app, settings = _make_feedback_app(tmp_path)
+    item_id = _seed_recommendation_item(settings.storage.db_path)
+
+    def fail_update(*args):
+        raise ValueError("状态更新失败")
+
+    monkeypatch.setattr(Database, "update_recommendation_item_status", fail_update)
+    response = app.test_client().post(
+        f"/api/dashboard/recommendations/items/{item_id}/feedback", json={"feedback_type": "dismissed"},
+    )
+    assert response.status_code == 400
+    with Database(settings.storage.db_path) as db:
+        assert db.get_recommendation_item(item_id)["status"] == "new"
+        assert db.conn.execute("SELECT count(*) FROM recommendation_feedback").fetchone()[0] == 0

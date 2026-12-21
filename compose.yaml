@@ -3,6 +3,7 @@ services:
     build:
       context: .
       args:
+        PYTHON_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim-bookworm}"
         INSTALL_BROWSER: "${INSTALL_BROWSER:-false}"
     image: pixiv-novel-sync:local
     init: true

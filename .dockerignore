@@ -3,6 +3,7 @@
 !Dockerfile
 !.dockerignore
 !pyproject.toml
+!setup.py
 !README.md
 !LICENSE
 !src/

@@ -197,8 +197,7 @@ class FileStorage:
         restrict = novel_data.get("restrict_value") or "public"
         if user_id is None or novel_id is None:
             return None
-        from .sync.utils import _filename_from_url
-        filename = _filename_from_url(cover_url)
+        from .sync.utils import _filename_from_url, asset_filename, recorded_asset_filename
         novel_dir = self.resolve_archive_dir(
             restrict,
             novel_data.get("archive_dir"),
@@ -207,7 +206,13 @@ class FileStorage:
             int(novel_id),
             str(title),
         )
-        return self.asset_path(novel_dir, "cover", filename)
+        recorded = novel_data.get('cover_local_path')
+        if recorded:
+            return self.asset_path(novel_dir, 'cover', recorded_asset_filename(cover_url, recorded))
+        current = self.asset_path(novel_dir, 'cover', asset_filename(cover_url))
+        if current.is_file():
+            return current
+        return self.asset_path(novel_dir, "cover", _filename_from_url(cover_url))
 
     def _collect_archive_paths(
         self, archive_refs: Iterable[dict[str, Any]]

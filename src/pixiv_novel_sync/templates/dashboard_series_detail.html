@@ -155,7 +155,7 @@
               <span><span class="font-medium text-gray-600">{{ formatNumber(novel.total_bookmarks) }}</span> 收藏</span>
               <span class="text-gray-300">|</span>
               <span><span class="font-medium text-gray-600">{{ formatNumber(novel.total_views) }}</span> 浏览</span>
-              <template v-if="novel.percent > 0">
+              <template v-if="novel.novel_id === continueNovelId">
                 <span class="text-gray-300">|</span>
                 <span class="text-brand-500 font-medium">上次阅读</span>
               </template>
@@ -199,7 +199,6 @@
       const error = ref(null);
       const deleting = ref(false);
 
-      const continueNovelId = ref(null);
       const rescueOverride = Vue.reactive({ action: '', note: '' });
       const rescueMessage = ref('');
       const rescueMessageType = ref('success');
@@ -309,34 +308,35 @@
         return map[s] || { label: '', class: '' };
       };
 
-      const chaptersWithProgress = computed(() => {
-        if (!series.value.novels) return [];
-
-        let bestProg = null;
-        let cNovelId = null;
-
-        const enhanced = series.value.novels.map(novel => {
-          let percent = 0;
-          try {
-            const savedStr = localStorage.getItem(progressPrefix + novel.novel_id);
-            if (savedStr) {
-              const saved = JSON.parse(savedStr);
-              if (typeof saved.progress === 'number') {
-                percent = Math.round(saved.progress * 100);
-                if (!bestProg || (saved.updatedAt || 0) > (bestProg.updatedAt || 0)) {
-                  bestProg = saved;
-                  cNovelId = novel.novel_id;
-                }
-              }
+      const chapterProgress = novel => {
+        const serverPercent = novel.reading_progress;
+        const percent = !novel.reading_is_reset && Number.isInteger(serverPercent)
+          && serverPercent >= 0 && serverPercent <= 100 ? serverPercent : 0;
+        const readAt = Date.parse(novel.last_read_at) || 0;
+        try {
+          const saved = JSON.parse(localStorage.getItem(progressPrefix + novel.novel_id));
+          if (Number.isFinite(saved?.progress) && saved.progress >= 0 && saved.progress <= 1
+            && (saved.novelId == null || saved.novelId === novel.novel_id)) {
+            const localTime = Number.isSafeInteger(saved.updatedAt) ? saved.updatedAt : 0;
+            if (!novel.reading_version || saved.serverVersion === novel.reading_version) {
+              return {percent: Math.round(saved.progress * 100), readAt: Math.max(localTime, readAt), hasProgress: true};
             }
-          } catch (e) {}
+          }
+        } catch {}
+        return {percent, readAt, hasProgress: !novel.reading_is_reset
+          && (percent > 0 || ['reading', 'completed'].includes(novel.reading_status))};
+      };
 
-          return { ...novel, percent };
-        });
+      const chaptersWithProgress = computed(() => (series.value.novels || []).map(novel => ({
+        ...novel, ...chapterProgress(novel)
+      })));
 
-        continueNovelId.value = cNovelId;
-
-        return enhanced;
+      const continueNovelId = computed(() => {
+        let latest = null;
+        for (const chapter of chaptersWithProgress.value) {
+          if (chapter.hasProgress && (!latest || chapter.readAt > latest.readAt)) latest = chapter;
+        }
+        return latest?.novel_id ?? null;
       });
 
       const continueReading = () => {

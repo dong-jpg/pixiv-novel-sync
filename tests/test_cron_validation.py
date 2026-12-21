@@ -81,14 +81,14 @@ PHASE2_CRONS: dict[str, str] = {
     "user_status": "30 6 */2 * *",
     "novel_status": "0 5,17 * * *",
     "series_status": "30 18 */2 * *",
-    "user_backup": "30 2 */3 * *",
+    "user_backup": "20 3 * * *",
     "pending_deletion_detection": "30 12 * * *",
-    "preference_analyze": "15 7,19 * * *",
+    "preference_analyze": "15 7 * * *",
     "recommendation_run": "0 11 * * *",
 }
 
 # 两个基准时刻：00:00 覆盖"当天还没跑过"，19:00 覆盖"当天已跑完、要跨到下一次"，
-# 后者才真正验证 */2 与 */3 的日步进（09-01 → 09-03 / 09-04）。
+# 后者验证 */2 的日步进（09-01 → 09-03）。
 _BASE_MIDNIGHT = datetime(2026, 9, 1, 0, 0, tzinfo=_SEOUL)
 _BASE_EVENING = datetime(2026, 9, 1, 19, 0, tzinfo=_SEOUL)
 
@@ -101,7 +101,7 @@ _EXPECTED_NEXT_RUNS: list[tuple[str, datetime, datetime]] = [
     ("user_status", _BASE_MIDNIGHT, datetime(2026, 9, 1, 6, 30, tzinfo=_SEOUL)),
     ("novel_status", _BASE_MIDNIGHT, datetime(2026, 9, 1, 5, 0, tzinfo=_SEOUL)),
     ("series_status", _BASE_MIDNIGHT, datetime(2026, 9, 1, 18, 30, tzinfo=_SEOUL)),
-    ("user_backup", _BASE_MIDNIGHT, datetime(2026, 9, 1, 2, 30, tzinfo=_SEOUL)),
+    ("user_backup", _BASE_MIDNIGHT, datetime(2026, 9, 1, 3, 20, tzinfo=_SEOUL)),
     ("pending_deletion_detection", _BASE_MIDNIGHT, datetime(2026, 9, 1, 12, 30, tzinfo=_SEOUL)),
     ("preference_analyze", _BASE_MIDNIGHT, datetime(2026, 9, 1, 7, 15, tzinfo=_SEOUL)),
     ("recommendation_run", _BASE_MIDNIGHT, datetime(2026, 9, 1, 11, 0, tzinfo=_SEOUL)),
@@ -113,9 +113,9 @@ _EXPECTED_NEXT_RUNS: list[tuple[str, datetime, datetime]] = [
     ("user_status", _BASE_EVENING, datetime(2026, 9, 3, 6, 30, tzinfo=_SEOUL)),
     ("novel_status", _BASE_EVENING, datetime(2026, 9, 2, 5, 0, tzinfo=_SEOUL)),
     ("series_status", _BASE_EVENING, datetime(2026, 9, 3, 18, 30, tzinfo=_SEOUL)),
-    ("user_backup", _BASE_EVENING, datetime(2026, 9, 4, 2, 30, tzinfo=_SEOUL)),
+    ("user_backup", _BASE_EVENING, datetime(2026, 9, 2, 3, 20, tzinfo=_SEOUL)),
     ("pending_deletion_detection", _BASE_EVENING, datetime(2026, 9, 2, 12, 30, tzinfo=_SEOUL)),
-    ("preference_analyze", _BASE_EVENING, datetime(2026, 9, 1, 19, 15, tzinfo=_SEOUL)),
+    ("preference_analyze", _BASE_EVENING, datetime(2026, 9, 2, 7, 15, tzinfo=_SEOUL)),
     ("recommendation_run", _BASE_EVENING, datetime(2026, 9, 2, 11, 0, tzinfo=_SEOUL)),
 ]
 
@@ -127,7 +127,8 @@ _EXPECTED_RUNS_PER_DAY: dict[str, int] = {
     "following_novels": 4,
     "novel_status": 2,
     "pending_deletion_detection": 1,
-    "preference_analyze": 2,
+    "user_backup": 1,
+    "preference_analyze": 1,
     "recommendation_run": 1,
 }
 

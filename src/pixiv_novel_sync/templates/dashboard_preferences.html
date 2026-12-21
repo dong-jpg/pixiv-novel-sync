@@ -194,7 +194,13 @@
 <script nonce="{[ csp_nonce() ]}">
 window.initVueApp({
   setup() {
-    const { ref, computed, onMounted } = Vue;
+    const { ref, computed, onMounted, onUnmounted } = Vue;
+    const polling = new Set();
+    let disposed = false;
+    onUnmounted(() => {
+      disposed = true;
+      for (const finish of polling) finish();
+    });
     const profiles = ref([]);
     const selected = ref(null);
     const loading = ref(false);
@@ -231,7 +237,7 @@ window.initVueApp({
       pageLoading.value = true;
       try {
         const res = await fetch('/api/dashboard/preferences/profiles');
-        const data = await res.json();
+        const data = await window.readJson(res);
         if (!res.ok || !data.ok) throw new Error(window.errorText(data, res));
         profiles.value = data.data || [];
         selected.value = profiles.value.find(p => p.is_default) || profiles.value[0] || null;
@@ -256,21 +262,32 @@ window.initVueApp({
     }
 
     async function pollJob(jobId, maxWaitMs = 300000, onUpdate = null) {
-      const startTime = Date.now();
-      while (Date.now() - startTime < maxWaitMs) {
-        const res = await fetch(`/api/dashboard/sync/status?job_id=${encodeURIComponent(jobId)}`);
-        const data = await res.json();
-        const job = data.job;
-        if (!job) throw new Error(window.errorText(data, res));
-        if (onUpdate) onUpdate(job);
-
-        if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled' || job.status === 'partial') {
-          return job;
-        }
-
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-      return { status: 'running', background: true };
+      if (disposed) return {status: 'running', background: true};
+      return new Promise((resolve, reject) => {
+        const finish = (job, error) => {
+          polling.delete(finish);
+          stop();
+          clearTimeout(timeout);
+          if (error) reject(error);
+          else resolve(job || {status: 'running', background: true});
+        };
+        polling.add(finish);
+        const timeout = setTimeout(finish, maxWaitMs);
+        const stop = window.createVisiblePoller(async () => {
+          try {
+            const res = await fetch(`/api/dashboard/sync/status?job_id=${encodeURIComponent(jobId)}`);
+            const data = await window.readJson(res);
+            if (!polling.has(finish)) return;
+            const job = data.job;
+            if (!job) return finish(null, new Error('未查询到任务，请到任务日志查看。'));
+            if (onUpdate) onUpdate(job);
+            if (['succeeded', 'failed', 'cancelled', 'partial'].includes(job.status)) finish(job);
+          } catch (error) {
+            if ([401, 403, 404].includes(error.status)) finish(null, error);
+            return false;
+          }
+        }, 1000, true);
+      });
     }
 
     async function buildSearchPlan() {

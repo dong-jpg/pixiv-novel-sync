@@ -6,9 +6,11 @@ import io
 import json
 import random
 import re
+import tempfile
 import time
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from lxml import etree
@@ -178,6 +180,44 @@ def test_unknown_or_missing_cover_is_skipped(tmp_path):
         assert _xml(book, "EPUB/content.opf").find("opf:metadata/opf:meta[@name='cover']", NS) is None
 
 
+@pytest.mark.parametrize("extra,embedded", [(-1, False), (0, True)])
+def test_cover_and_illustrations_share_one_image_budget(tmp_path, extra, embedded):
+    data = b"\x89PNG\r\n\x1a\n" + bytes(32)
+    cover, illustration = tmp_path / "cover.png", tmp_path / "illustration.png"
+    cover.write_bytes(data)
+    illustration.write_bytes(data)
+    with _book("[uploadedimage:3]", cover_path=cover, inline_images={"uploadedimage:3": illustration},
+               image_budget=2 * len(data) + extra) as book:
+        assert book.read("EPUB/images/cover.png") == data
+        assert ("EPUB/images/illustration_1.png" in book.namelist()) is embedded
+        assert ("此处原有插图" in _body_text(book, "EPUB/chap_001.xhtml")) is not embedded
+
+
+def test_oversize_image_is_not_opened_or_charged_to_other_images(tmp_path):
+    cover = Mock()
+    cover.stat.return_value.st_size = 8 * 1024**2 + 1
+    illustration = tmp_path / "illustration.png"
+    data = b"\x89PNG\r\n\x1a\n" + bytes(32)
+    illustration.write_bytes(data)
+    with _book("[uploadedimage:3]", cover_path=cover, inline_images={"uploadedimage:3": illustration}) as book:
+        assert book.read("EPUB/images/illustration_1.png") == data
+        assert "EPUB/cover.xhtml" not in book.namelist()
+    cover.open.assert_not_called()
+    cover.read_bytes.assert_not_called()
+
+
+def test_cover_read_is_bounded_even_if_file_grows_after_size_check():
+    cover = Mock()
+    cover.stat.return_value.st_size = 16
+    stream = io.BytesIO(b"\x89PNG\r\n\x1a\n" + bytes(128))
+    stream.read = Mock(wraps=stream.read)
+    cover.open.return_value = stream
+    with _book("正文", cover_path=cover, image_budget=16) as book:
+        assert not any(name.startswith("EPUB/images/") for name in book.namelist())
+    stream.read.assert_called_once_with(17)
+    assert stream.closed
+
+
 def test_single_page_book_has_no_nav_page_in_the_spine():
     book = _book("只有一页的正文")
     opf = _xml(book, "EPUB/content.opf")
@@ -272,6 +312,20 @@ def export_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return app.test_client()
 
 
+@pytest.fixture
+def spooled_archives(monkeypatch):
+    archives = []
+
+    def spool(*, max_size):
+        assert max_size == 8 * 1024**2
+        archive = tempfile.SpooledTemporaryFile(max_size=max_size)
+        archives.append(archive)
+        return archive
+
+    monkeypatch.setattr("pixiv_novel_sync.web.epub.SpooledTemporaryFile", spool)
+    return archives
+
+
 def test_batch_export_names_carry_the_novel_id(export_client):
     response = export_client.post("/api/dashboard/novels/export-epub", json={"novel_ids": [101, 102, 101, 999]})
     assert response.status_code == 200
@@ -294,10 +348,37 @@ def test_single_export_still_returns_one_epub(export_client):
     assert b"<ruby>" in book.read("EPUB/chap_001.xhtml")
 
 
-def test_batch_export_without_archived_text_never_returns_empty_zip(export_client):
+def test_batch_export_without_archived_text_never_returns_empty_zip(export_client, spooled_archives):
     response = export_client.post("/api/dashboard/novels/export-epub", json={"novel_ids": [998, 999]})
     assert response.status_code == 422
     assert response.get_json()["skipped_novel_ids"] == [998, 999]
+    assert spooled_archives[0].closed
+
+
+def test_large_batch_spools_to_disk_until_response_closes(export_client, spooled_archives, monkeypatch):
+    monkeypatch.setattr(epub_exporter, "create_epub_from_novel", lambda *args, **kwargs: bytes(4 * 1024**2))
+    response = export_client.post(
+        "/api/dashboard/novels/export-epub", json={"novel_ids": [101, 102]}, buffered=False,
+    )
+    try:
+        assert response.status_code == 200
+        assert response.content_length > 8 * 1024**2
+        assert not spooled_archives[0].closed
+        assert spooled_archives[0]._rolled
+        assert next(iter(response.response)).startswith(b"PK")
+    finally:
+        response.close()
+    assert spooled_archives[0].closed
+
+
+def test_batch_export_closes_temporary_archive_on_generation_failure(export_client, spooled_archives, monkeypatch):
+    def fail_generation(*args, **kwargs):
+        raise OSError("EPUB failure")
+
+    monkeypatch.setattr(epub_exporter, "create_epub_from_novel", fail_generation)
+    with pytest.raises(OSError, match="EPUB failure"):
+        export_client.post("/api/dashboard/novels/export-epub", json={"novel_ids": [101, 102]})
+    assert spooled_archives[0].closed
 
 
 @pytest.mark.parametrize("values", [[True], [1.5], ["invalid"], [2**63], list(range(1, 52))])

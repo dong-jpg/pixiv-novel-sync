@@ -15,6 +15,19 @@ def test_submit_creates_queued_job():
     assert manager.get_job(state.job_id) is state
 
 
+def test_current_job_prefers_active_job_over_newer_waiter():
+    manager = JobManager()
+    running = manager.submit(JobSpec(source=JobSource.WEB, task_types=["bookmark"]))
+    manager.mark_running(running.job_id)
+    waiting = manager.submit(JobSpec(source=JobSource.WEB, task_types=["novel_status"]))
+    assert manager.latest_job() is waiting
+    assert manager.current_job() is running
+    manager.request_cancel(running.job_id)
+    assert manager.current_job() is running
+    manager.mark_cancelled(running.job_id)
+    assert manager.current_job() is waiting
+
+
 def test_add_log_trims_middle_keeps_head_and_tail():
     """截断保头尾各半：熔断根因常在任务开头，纯保尾会把诊断线索全截掉。"""
     manager = JobManager(max_logs=2, max_jobs=10)

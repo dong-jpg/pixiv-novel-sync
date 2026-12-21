@@ -1592,7 +1592,7 @@ class AiCoreMixin:
             return False
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) >= parsed
+        return _utc_now() >= parsed
 
     def mark_ai_job_output_started(
         self,
