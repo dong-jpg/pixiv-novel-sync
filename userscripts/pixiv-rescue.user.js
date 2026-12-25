@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv 小说私人备份救援阅读
 // @namespace    https://pixiv.dongboapp.com/
-// @version      0.14.2
+// @version      0.14.3
 // @description  在 Pixiv 小说/系列明细页及收藏/追更列表页识别失效内容，从私人备份读取并标记救援内容；「好P友新作」tab 改为「拯救系列」，追更列表空白框原位替换为备份卡片。
 // @author       dong-jpg
 // @license      MIT
@@ -40,7 +40,7 @@
     const custom = String(GM_getValue('pixivRescueOrigin', '') || '').trim();
     return (custom || DEFAULT_API_ORIGIN).replace(/\/$/, '');
   }
-  const SCRIPT_VERSION = '0.14.2';
+  const SCRIPT_VERSION = '0.14.3';
   // Pixiv 手机站正文容器的 gothic 字体栈（2026-10-23 实测 #novel-text-container
   // 的内联 font-family，Aa 设置默认值）。阅读层正文用同一套，排版才能逐字对齐。
   const PIXIV_GOTHIC_FONT = '"Avenir Next",Avenir,"Source Sans","Noto Sans",Roboto,Verdana,"Pingfang SC","Hiragino Sans GB","Lantinghei SC","Source Han Sans CN","Noto Sans CJK SC","Microsoft Yahei",DengXian,YuGothic,"Hiragino Kaku Gothic Pro",Meiryo,"Source Han Sans","Source Han Sans JP","Noto Sans CJK JP","Pingfang TC","Pingfang HK","Hiragino Sans CNS","Lantinghei TC","Source Han Sans TW","Source Han Sans HK","Noto Sans CJK TC","Microsoft JhengHei","Apple SD Gothic Neo","Source Han Sans K","Source Han Sans KR","Noto Sans CJK KR","Malgun Gothic",sans-serif';
@@ -667,6 +667,7 @@
             // 重建后的「正常卡片」外观：沿用 Pixiv 卡片的信息层级（封面左、文字右），
       // 只在封面右上角放一个小「拯救」标识；不再整块红色（用户反馈像警告）。
       '.pixiv-rescue-rescued-card{padding:0}',
+      '.pixiv-rescue-rescued-card > :not(.pixiv-rescue-rescued-link),.pixiv-rescue-original{display:none!important}',
       '.pixiv-rescue-rescued-link{display:flex;gap:12px;padding:10px 0;color:inherit;text-decoration:none;align-items:flex-start}',
       '.pixiv-rescue-rescued-cover{position:relative;flex:0 0 64px;width:64px;height:90px;border-radius:2px;overflow:hidden;background:#f3f4f6}',
       '.pixiv-rescue-rescued-img{width:100%;height:100%;object-fit:cover;display:block}',
@@ -1624,19 +1625,6 @@
     return pathWithoutLangPrefix() === '/following/watchlist/novels';
   }
 
-  function climbToCard(node) {
-    // 列表卡片容器：手机端生产实测是 div.works-item（不是 li）。先锚定已知
-    // 容器类，退回 li，最后才按「文本仍只有失效提示」向上爬。
-    const card = node.closest('div.works-item, li');
-    if (card && card !== document.body) return card;
-    let current = node;
-    for (let i = 0; i < 5 && current.parentElement; i += 1) {
-      current = current.parentElement;
-      if (String(current.textContent || '').trim().length > BROKEN_CARD_TEXT_LIMIT * 3) break;
-    }
-    return current;
-  }
-
   // text 是已 trim 的 textContent
   function textMatchesUnavailable(text) {
     if (!text || text.length > BROKEN_CARD_TEXT_LIMIT) return false;
@@ -1645,22 +1633,31 @@
     });
   }
 
-  function elementMatchesUnavailable(node) {
-    if (!node) return false;
-    return textMatchesUnavailable(String(node.textContent || '').trim());
+  const WORK_LINK_SELECTOR = 'a[href*="/novel/show.php?id="], a[href*="/novel/series/"]';
+  const NATIVE_WORK_LINK_SELECTOR = ':is(' + WORK_LINK_SELECTOR + '):not(.pixiv-rescue-rescued-link)';
+  const WORK_SOURCE_SELECTOR = WORK_LINK_SELECTOR + ', [data-gtm-value]';
+  // 一张原生卡对应一次查询（含未命中）和至多一个救援链接。每轮扫描及离开列表时回收。
+  const handledCards = new Map();
+
+  function hasNeighboringWork(node) {
+    const parent = node.parentElement;
+    const ownLink = handledCards.get(parent)?.link;
+    for (const sibling of parent.children) {
+      if (sibling === node || sibling === ownLink) continue;
+      if (sibling.matches(WORK_SOURCE_SELECTOR) || sibling.querySelector(WORK_SOURCE_SELECTOR)) return true;
+    }
+    return false;
   }
 
-  function cardIsBroken(card) {
-    // 先看链接元素本身；Pixiv 的卡片结构是嵌套的，提示文案可能在链接的
-    // 祖先容器里（白块卡片整体替换掉了标题/封面区），所以再向上查四层。
-    // 层数依据 2026-10-20 手机端生产 DOM 实测：文案在 a.outer-router-link 内
-    // 第 3 层 div（f-title-xs → novel-info → works-item-novel-content → a），
-    // 旧版只查两层导致「该作品无法显示」永远识别不到。
-    const targets = [card];
-    let node = card;
-    const boundary = card.closest('div.works-item, li');
+  function findBrokenCard(source) {
+    // 有明确外框的卡片按外框去重。缺少外框时只取最近的失效占位，避免把相邻作品
+    // 的提示或独立链接旁边的备份标题一起读进来。
+    const boundary = source.closest('div.works-item, li');
+    const targets = [source];
+    let node = source;
     for (let i = 0; i < 4 && node && node.parentElement; i += 1) {
-      if (node === boundary) break;
+      if (node === boundary || node.parentElement === document.body) break;
+      if (!boundary && hasNeighboringWork(node)) break;
       node = node.parentElement;
       targets.push(node);
     }
@@ -1670,14 +1667,18 @@
     let tooLong = false;
     for (const target of targets) {
       if (!tooLong) {
-        const text = String(target.textContent || '').trim();
+        // 复核时只读 Pixiv 原文。备份标题可能很长，也可能恰好包含失效提示。
+        const rescueLink = handledCards.get(target)?.link;
+        const text = rescueLink && rescueLink.parentElement === target
+          ? Array.from(target.childNodes, node => node === rescueLink ? '' : node.textContent).join('').trim()
+          : String(target.textContent || '').trim();
         if (text.length > BROKEN_CARD_TEXT_LIMIT) tooLong = true;
-        else if (textMatchesUnavailable(text)) return true;
+        else if (textMatchesUnavailable(text)) return boundary || target;
       }
       // Pixiv 官方的「不可见作品」容器类名：比文案匹配更稳定的结构信号
-      if (typeof target.className === 'string' && target.className.includes('invisible-work-container')) return true;
+      if (typeof target.className === 'string' && target.className.includes('invisible-work-container')) return boundary || target;
     }
-    return false;
+    return null;
   }
 
   // 链接指向的作品：{type, id}；不是正文/系列链接返回 null。登记失效卡与回调复核共用这一个判定
@@ -1689,27 +1690,33 @@
     return novelMatch ? { type: 'novel', id: novelMatch[1] } : null;
   }
 
-  // lookup 应答回来时，卡片还是不是登记时那部作品：仍在页面上、仍是 card-pending、登记时取 ID 的
-  // 那个节点（链接 / data-gtm-value）还在卡片里且 ID 没变。Pixiv 列表是 Vue 渲染的，翻页时可能
-  // 复用同一个节点改画另一部作品；0.12.1 及以前不核对，迟到的应答会把上一部的备份画到这张卡上
+  // Vue 翻页可能只更新原节点的链接或文案。请求返回时、显示备份后都要复核这个节点。
   function entryStillMatches(entry) {
-    if (!isBookmarksListPage() && !isWatchlistPage()) return false;
-    const card = entry.card;
-    if (!card.isConnected || card.getAttribute(ROOT_ATTRIBUTE) !== 'card-pending') return false;
-    const source = entry.source;
-    if (!source || !source.isConnected || !card.contains(source)) return false;
-    if (entry.type === 'unknown') return String(source.getAttribute('data-gtm-value') || '').trim() === entry.id && cardIsBroken(card);
+    const { card, source } = entry;
+    if (!card.isConnected || !card.contains(source) || !card.hasAttribute(ROOT_ATTRIBUTE)) return false;
+    if (findBrokenCard(source) !== card) return false;
+    if (entry.type === 'unknown') {
+      return String(source.getAttribute('data-gtm-value') || '').trim() === entry.id
+        && !source.closest(NATIVE_WORK_LINK_SELECTOR) && !card.querySelector(NATIVE_WORK_LINK_SELECTOR);
+    }
+    if (!source.matches(WORK_LINK_SELECTOR)) return false;
     const work = linkWork(source);
-    return Boolean(work) && work.type === entry.type && work.id === entry.id && cardIsBroken(source);
+    return Boolean(work) && work.type === entry.type && work.id === entry.id;
   }
 
-  const handledCardIdentities = new WeakMap();
-  const pendingCards = new WeakMap();
-
-  function clearPendingCard(entry) {
-    if (pendingCards.get(entry.card) !== entry) return;
-    pendingCards.delete(entry.card);
-    if (entry.card.getAttribute(ROOT_ATTRIBUTE) === 'card-pending') entry.card.removeAttribute(ROOT_ATTRIBUTE);
+  function clearListCard(entry) {
+    const { card, link } = entry;
+    if (handledCards.get(card) !== entry) return;
+    handledCards.delete(card);
+    card.removeAttribute(ROOT_ATTRIBUTE);
+    if (!link) return;
+    card.classList.remove('pixiv-rescue-rescued-card', 'pixiv-rescue-original');
+    const img = link.querySelector('img');
+    if (img) {
+      coverObserver?.unobserve(img);
+      coverRetryObserver?.unobserve(img);
+    }
+    link.remove();
   }
 
   function collectBrokenCards(roots) {
@@ -1730,42 +1737,25 @@
       // 标记为 pending 而非终态：查询失败时会撤销（见 markBrokenCards 的 catch），
       // 下一轮扫描允许重试。A14-03 的根因就是这里先写了永久标记。
       card.setAttribute(ROOT_ATTRIBUTE, 'card-pending');
-      handledCardIdentities.set(card, type + ':' + id);
       const entry = { type: type, id: id, card: card, source: source };
-      pendingCards.set(card, entry);
+      handledCards.set(card, entry);
       broken.push(entry);
-    }
-
-    // 卡片已被处理过（终态 card / 处理中 card-pending）都跳过，等待中的卡片由
-    // 上一轮的回调负责收尾——pending 挂太久（请求超时等）会由 catch 撤销。
-    function alreadyHandled(card, type, id) {
-      const state = card.getAttribute(ROOT_ATTRIBUTE);
-      if (state !== 'card' && state !== 'card-pending') return false;
-      if (handledCardIdentities.get(card) === type + ':' + id) return true;
-      pendingCards.delete(card);
-      card.removeAttribute(ROOT_ATTRIBUTE);
-      card.classList.remove('pixiv-rescue-rescued-card');
-      return false;
     }
 
     // 1) 有链接的失效卡片。去重键是共享容器（div.works-item / li）而不是链接
     // 自身：手机端生产实测同一失效卡有两个嵌套 <a>（outer-router-link 外层 +
     // 内层，href 相同），旧版在链接上打标记，第二个链接不认第一个，同一张卡
     // 注册两次、两个「已备份」徽标叠在同一张卡上（用户看到的挤压重影）。
-    const handledCards = new Set();
-    matching('a[href*="/novel/show.php?id="], a[href*="/novel/series/"]').forEach(function (link) {
+    matching(WORK_LINK_SELECTOR).forEach(function (link) {
       // 脚本自己画的卡片/面板（见 OWN_UI_SELECTOR）不是 Pixiv 的失效卡；
       // .novel-series-thumbnail-detail 是 Pixiv 只给能显示的系列画的追更卡。追更不多时，
       // 健康卡的链接上查四层会连带旁边空白框的「该作品无法显示」且总字数不到 64，
       // 不排除就会把健康卡当成失效卡整块重画（位置对齐也跟着坏）
       if (link.closest(OWN_UI_SELECTOR) || link.closest('.novel-series-thumbnail-detail')) return;
-      const card = link.closest('div.works-item, li') || link;
-      if (handledCards.has(card)) return;
       const work = linkWork(link);
       if (!work) return;
-      if (alreadyHandled(card, work.type, work.id)) { handledCards.add(card); return; }
-      if (!cardIsBroken(link)) return;
-      handledCards.add(card);
+      const card = findBrokenCard(link);
+      if (!card || handledCards.has(card)) return;
       register(card, work.id, work.type, link);
     });
 
@@ -1774,13 +1764,10 @@
     matching('[data-gtm-value]').forEach(function (node) {
       const value = String(node.getAttribute('data-gtm-value') || '').trim();
       if (!/^\d{3,12}$/.test(value)) return;
-      if (node.closest(OWN_UI_SELECTOR)) return;
-      const card = climbToCard(node);
-      if (!card || card === document.body) return;
-      if (card.querySelector('a[href*="/novel/show.php?id="], a[href*="/novel/series/"]')) return;
-      if (alreadyHandled(card, 'unknown', value)) return;
-      // 卡片本身（或其附近文本）必须就是失效提示，避免把健康卡片的 gtm 值也抓进来
-      if (!cardIsBroken(card) && !elementMatchesUnavailable(card)) return;
+      if (node.closest(OWN_UI_SELECTOR) || node.closest(NATIVE_WORK_LINK_SELECTOR)) return;
+      const card = findBrokenCard(node);
+      if (!card || handledCards.has(card)) return;
+      if (card.querySelector(NATIVE_WORK_LINK_SELECTOR)) return;
       register(card, value, 'unknown', node);
     });
 
@@ -1826,13 +1813,10 @@
   // 把失效卡片重建为「正常卡片」外观：封面 + 标题 + 作者，右上角一个小巧的
   // 「拯救」标识。用户反馈红色整块太像警告，且备份本身有封面却没用上。
   // 无封面（或封面加载失败）时退化为纯文字卡片，不显示破图。
-  function renderRescuedCard(card, match, isSeries) {
+  function renderRescuedCard(entry, match) {
     const title = match.title || '未命名';
     const author = match.author_name || '';
-    const isNovel = !isSeries && match.novel_id;
-    // 清空 Pixiv 的失效占位内容，保留外层容器（布局/间距由它维持）
-    clearNode(card);
-    card.classList.add('pixiv-rescue-rescued-card');
+    const isNovel = entry.type !== 'series' && match.novel_id;
 
     const link = element('a', 'pixiv-rescue-rescued-link');
     // 跳转到 Pixiv 正文页并带 &pixiv_rescue=1 标记。目标页据此直接渲染备份，
@@ -1873,8 +1857,20 @@
     }
 
     link.append(coverBox, body);
-    card.append(link);
-    handledCardIdentities.set(card, (isNovel ? 'novel:' : 'series:') + (isNovel ? match.novel_id : (match.series_id || match.novel_id)));
+    entry.link = link;
+    placeRescuedLink(entry);
+  }
+
+  // 保留 Vue 持有的节点。翻页时 Vue 可能重写 class 或移动原卡，仅在位置或样式变化时更新。
+  function placeRescuedLink({ card, source, link }) {
+    if (card === source) {
+      // 独立链接不能嵌套另一个 a。
+      card.classList.toggle('pixiv-rescue-original', true);
+      if (card.nextElementSibling !== link) card.after(link);
+    } else {
+      card.classList.toggle('pixiv-rescue-rescued-card', true);
+      if (link.parentElement !== card) card.append(link);
+    }
   }
 
   function lookupPaused(scope) {
@@ -1894,6 +1890,15 @@
   }
 
   function markBrokenCards(roots) {
+    // 即使查询暂时退避，已换作品、恢复正常或移除的卡片也要立即撤下旧备份。
+    handledCards.forEach(function (entry, card) {
+      if (entryStillMatches(entry)) {
+        if (entry.link) placeRescuedLink(entry);
+        return;
+      }
+      clearListCard(entry);
+      if (roots && card.isConnected) roots.push(card);
+    });
     const scope = cacheKeySuffix();
     if (lookupPaused(scope)) return;
     const found = collectBrokenCards(roots);
@@ -1916,8 +1921,7 @@
         ? (readCachedLookup(cachedEntries, entry.id, 'series') || readCachedLookup(cachedEntries, entry.id, 'novel'))
         : readCachedLookup(cachedEntries, entry.id, entry.type);
       if (cached) {
-        renderRescuedCard(entry.card, cached, entry.type === 'series');
-        pendingCards.delete(entry.card);
+        renderRescuedCard(entry, cached);
         entry.card.setAttribute(ROOT_ATTRIBUTE, 'card');
       } else {
         pendingEntries.push(entry);
@@ -1927,6 +1931,10 @@
     tokenProbed = scope;
     buildLookupBatches(pendingEntries).forEach(function (batch) {
       apiGet(buildLookupPath(batch.novelIds, batch.seriesIds)).then(function (data) {
+        if (!isBookmarksListPage() && !isWatchlistPage()) {
+          batch.entries.forEach(clearListCard);
+          return;
+        }
         const novels = {};
         (data.novels || []).forEach(function (item) { novels[item.novel_id] = item; });
         const series = {};
@@ -1935,11 +1943,10 @@
         batch.entries.forEach(function (entry) {
           // 卡片已经不是登记时那部作品：不写，撤掉 pending 让下一轮扫描按它现在的样子重新判断
           // （查到的结果已进缓存，同一部作品再出现时直接命中）
-          if (pendingCards.get(entry.card) !== entry || !entryStillMatches(entry)) {
-            clearPendingCard(entry);
+          if (handledCards.get(entry.card) !== entry || !entryStillMatches(entry)) {
+            clearListCard(entry);
             return;
           }
-          pendingCards.delete(entry.card);
           const novelMatch = novels[entry.id];
           const seriesMatch = series[entry.id];
           const match = entry.type === 'series' ? seriesMatch
@@ -1947,10 +1954,10 @@
           // 这批已成功应答：卡片转终态，不再重复查询（无备份的也转，避免每轮空查）
           entry.card.setAttribute(ROOT_ATTRIBUTE, 'card');
           if (!match) return;
-          renderRescuedCard(entry.card, match, entry.type === 'series');
+          renderRescuedCard(entry, match);
         });
       }).catch(function (error) {
-        batch.entries.forEach(clearPendingCard);
+        batch.entries.forEach(clearListCard);
         deferLookup(scope, error);
       });
     });
@@ -1975,6 +1982,10 @@
           if (!node || node.closest(OWN_UI_SELECTOR)) return;
           const card = node.closest('div.works-item,li,[data-gtm-value],a[href],.novel-series-not-viewable-detail');
           if (card) dirty.add(card);
+          // 独立原卡被移除时，旁边的备份链接仍在页面上，也要触发复核。
+          for (const removed of record.removedNodes) {
+            if (handledCards.has(removed)) dirty.add(removed);
+          }
           for (const added of record.addedNodes) {
             if (added.nodeType === 1 && !added.closest(OWN_UI_SELECTOR)) dirty.add(added);
           }
@@ -2015,7 +2026,7 @@
   // 旁边还有被隐藏的「该作品无法显示」，不跳过就会被当成失效卡再「救」一次
   const OWN_UI_SELECTOR = ['feed', 'watch-card', 'sheet', 'content'].map(function (value) {
     return '[' + ROOT_ATTRIBUTE + '="' + value + '"]';
-  }).join(',');
+  }).concat('.pixiv-rescue-rescued-link').join(',');
 
   function isFeedPage() {
     const path = pathWithoutLangPrefix();
@@ -2655,6 +2666,7 @@
     if (!isWatchlistPage()) pruneWatchCards();
     if (!isFeedPage()) removeFeedObserver();
     if (!isBookmarksListPage() && !isWatchlistPage() && window.__pixivRescueObserver) {
+      handledCards.forEach(clearListCard);
       window.__pixivRescueObserver.disconnect();
       window.__pixivRescueObserver = null;
       window.clearTimeout(listScanTimer);

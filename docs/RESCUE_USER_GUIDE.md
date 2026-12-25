@@ -4,6 +4,8 @@
 
 内容以源码实际行为为准（`src/pixiv_novel_sync/rescue_web.py`、`src/pixiv_novel_sync/storage/rescue.py`、`src/pixiv_novel_sync/storage/rescue_catalog.py`、`src/pixiv_novel_sync/storage/rescue_reader.py`、`src/pixiv_novel_sync/storage/rescue_chapters.py`、`userscripts/pixiv-rescue.user.js`）。
 
+0.14.3 修复小说收藏页翻页后仍显示上一页救援卡片的问题。脚本保留 Pixiv 原有的卡片，翻页时核对当前作品的 ID 和失效提示，排除相邻作品的提示和备份标题。作品恢复正常时，页面会显示原来的卡片。
+
 0.14.2 支持按 Esc 关闭“作品情报”面板。点击救援卡片后，浏览器临时保存的跳转记录仅在匹配的作品上使用一次。带 `pixiv_rescue=1` 的链接仍可直接打开私人备份。
 
 0.14.1 改进了列表卡片复用、目录翻页和请求失败时的处理。系列目录按可核实的章节 ID 识别作品，历史备份保留在本地。升级后请在脚本管理器里核对实际安装版本。

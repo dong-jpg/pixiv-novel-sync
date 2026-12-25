@@ -84,7 +84,7 @@ def test_userscript_matches_list_pages_without_disturbing_healthy_cards() -> Non
 
     assert "isBookmarksListPage" in script
     assert "isWatchlistPage" in script
-    assert "cardIsBroken" in script
+    assert "findBrokenCard" in script
     assert "/api/rescue/v1/lookup" in script
     assert "personal_hold" in script
     # 健康卡片不进候选：文本超过阈值的卡片直接跳过
@@ -142,10 +142,11 @@ def test_userscript_locks_a14_fixes() -> None:
     assert "'该作品无法显示'" in script
     assert "invisible-work-container" in script
     assert "div.works-item" in script
-    # 失效文案距链接卡片 3 层深，cardIsBroken 上查四层
+    # 失效文案距链接卡片 3 层深，findBrokenCard 上查四层
     assert "for (let i = 0; i < 4 && node && node.parentElement; i += 1)" in script
     # 0.3.7：去重键是共享容器（同一失效卡的双嵌套 <a> 只注册一次，单徽标）
-    assert "link.closest('div.works-item, li') || link" in script
+    assert "source.closest('div.works-item, li')" in script
+    assert "return boundary || target" in script
     assert "handledCards" in script
     # 0.4.0/0.4.1：列表页注入样式（旧版徽标 CSS 从未进列表页）
     assert "addStyles()" in script
@@ -417,7 +418,7 @@ def test_completed_negative_lookup_is_rechecked_when_card_identity_changes(rescu
             page.locator("#slot a").evaluate("node => node.setAttribute('href','/novel/show.php?id=102')")
         page.wait_for_function("document.querySelector('#slot').textContent.includes('第二本的备份')")
         assert sum(item["url"] == prefix + "102" for item in page.evaluate("window.__rescueRequests")) == 1
-        assert page.locator("#slot a").get_attribute("href") == "/novel/show.php?id=102&pixiv_rescue=1"
+        assert page.locator("#slot a:visible").get_attribute("href") == "/novel/show.php?id=102&pixiv_rescue=1"
     finally:
         page.close()
 
@@ -1895,7 +1896,7 @@ def test_userscript_card_scan_stops_reading_ancestor_text_past_limit() -> None:
     0.12.0 每层都取 textContent，外两层常是整个列表乃至整页（审查实测 60 张卡单轮 59 ms）。
     判定结果与旧版逐个等价：`.probe0121` 的对照在 60 张卡的列表、测试夹具与 2000+ 个随机节点上零差异。
     """
-    body = _script().split("function cardIsBroken(card) {", 1)[1].split("\n  }\n", 1)[0]
+    body = _script().split("function findBrokenCard(source) {", 1)[1].split("\n  }\n", 1)[0]
     loop = body.split("for (const target of targets) {", 1)[1]
     assert loop.index("if (!tooLong) {") < loop.index("target.textContent")
     assert "if (text.length > BROKEN_CARD_TEXT_LIMIT) tooLong = true;" in loop
@@ -2033,6 +2034,130 @@ def test_userscript_fixture_ten_thousand_blank_lines_render_in_linear_time(rescu
 def _held_lookup_novel(novel_id: int, title: str) -> dict:
     return {"novels": [{"novel_id": novel_id, "title": title, "author_name": "作者", "has_cover": False,
                         "personal_hold": True}], "series": []}
+
+
+def test_bookmark_paging_reuses_both_rescued_slots_and_returns_from_cache(rescue_browser):
+    """Vue 持有原链接的引用，翻页时在原节点上更新作品 ID 和标题。"""
+    page = rescue_browser.new_page()
+    try:
+        page.clock.install(time=1_800_000_000_000)
+        first = LOOKUP_URL + "101%2C102"
+        second = LOOKUP_URL + "201"
+        html = '<ul id="list">' + _broken_card_html(101) + _broken_card_html(102) + '</ul>'
+        _install_list_script(page, html, {
+            first: {"novels": [{"novel_id": 101, "title": "第一本"}, {"novel_id": 102, "title": "第二本"}], "series": []},
+            second: _held_lookup_novel(201, "第三本"),
+        }, {"pixivRescueToken": LIST_TOKEN}, hold=["novel_ids=101"])
+        page.evaluate("""() => {
+            const [a, b] = document.querySelectorAll('#list a');
+            window.showBookmarks = (p) => {
+                history.pushState({}, '', '?p=' + p);
+                a.href = '/novel/show.php?id=' + (100 * p + 1);
+                b.href = '/novel/show.php?id=' + (100 * p + 2);
+                a.querySelector('div div div').textContent = p === 3 ? '第三页作品' : '该作品无法显示';
+                b.querySelector('div div div').textContent = p === 1 ? '该作品无法显示' : '正常作品';
+            };
+            window.__rescueRelease('novel_ids=101');
+        }""")
+        titles = page.locator('#list .pixiv-rescue-rescued-title')
+        assert titles.all_inner_texts() == ["第一本", "第二本"]
+        page.evaluate('window.showBookmarks(2)')
+        page.clock.run_for(3500)
+        assert titles.all_inner_texts() == ["第三本"]
+        assert page.locator('#list li').last.inner_text() == "正常作品"
+        assert page.locator('#list li').first.locator('a:visible').get_attribute('href') == (
+            '/novel/show.php?id=201&pixiv_rescue=1'
+        )
+        page.evaluate('window.showBookmarks(3)')
+        page.clock.run_for(500)
+        assert titles.count() == 0
+        assert page.locator('#list a:visible').all_inner_texts() == ["第三页作品", "正常作品"]
+        page.evaluate('window.showBookmarks(1)')
+        page.clock.run_for(500)
+        assert titles.all_inner_texts() == ["第一本", "第二本"]
+        assert _feed_requests(page, first) == _feed_requests(page, second) == 1
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["link", "gtm"])
+def test_bookmark_paging_keeps_unwrapped_placeholders_separate(rescue_browser, linked):
+    """没有 li 或 works-item 时，邻卡的提示和上一页的备份标题都不能算作失效证据。"""
+    page = rescue_browser.new_page()
+    try:
+        page.clock.install(time=1_800_000_000_000)
+        url = LOOKUP_URL + "101%2C102"
+        if linked:
+            template = '<a id="work{0}" href="/novel/show.php?id={0}">该作品无法显示</a>'
+        else:
+            template = '<div id="work{0}" data-gtm-value="{0}">该作品无法显示</div>'
+            url += "&series_ids=101%2C102"
+        html = "<main>" + template.format(101) + template.format(102) + "</main>"
+        _install_list_script(page, html, {url: {
+            "novels": [{"novel_id": 101, "title": "第一本"}, {"novel_id": 102, "title": "作品不存在"}],
+            "series": [],
+        }}, {"pixivRescueToken": LIST_TOKEN})
+        page.clock.run_for(500)
+        titles = page.locator(".pixiv-rescue-rescued-title")
+        assert titles.all_inner_texts() == ["第一本", "作品不存在"]
+        page.evaluate("""() => {
+            history.pushState({}, '', '?p=2');
+            document.querySelector('#work101').textContent = '正常';
+        }""")
+        page.clock.run_for(500)
+        assert titles.all_inner_texts() == ["作品不存在"]
+        assert page.locator("#work101").is_visible()
+        page.evaluate("document.querySelector('#work102').textContent = '已恢复'")
+        page.clock.run_for(3500)
+        assert titles.count() == 0
+        assert page.locator("#work102").is_visible()
+        assert _feed_requests(page, url) == 1
+    finally:
+        page.close()
+
+
+def test_bookmark_paging_tracks_original_card_when_classes_change_or_link_disappears(rescue_browser):
+    page = rescue_browser.new_page()
+    try:
+        page.clock.install(time=1_800_000_000_000)
+        html = '<main><a id="work" href="/novel/show.php?id=101">该作品无法显示</a></main>'
+        url = LOOKUP_URL + "101"
+        _install_list_script(page, html, {url: _held_lookup_novel(101, "第一本")}, {"pixivRescueToken": LIST_TOKEN})
+        page.clock.run_for(500)
+        page.evaluate("document.querySelector('#work').className = 'selected'")
+        page.clock.run_for(500)
+        assert page.locator("main a:visible").count() == 1
+        assert page.locator(".pixiv-rescue-rescued-link").is_visible()
+        page.evaluate("document.querySelector('#work').remove()")
+        page.clock.run_for(500)
+        assert page.locator(".pixiv-rescue-rescued-link").count() == 0
+        assert _feed_requests(page, url) == 1
+    finally:
+        page.close()
+
+
+def test_bookmark_rescue_rechecks_native_placeholder_without_link(rescue_browser):
+    page = rescue_browser.new_page()
+    try:
+        page.clock.install(time=1_800_000_000_000)
+        url = LOOKUP_URL + "101&series_ids=101"
+        title = "备份标题" * 20
+        _install_list_script(page, '<li id="slot"><span data-gtm-value="101">该作品无法显示</span></li>', {
+            url: _held_lookup_novel(101, title),
+        }, {"pixivRescueToken": LIST_TOKEN}, hold=["novel_ids=101"])
+        page.evaluate("""() => {
+            window.placeholder = document.querySelector('#slot span');
+            window.__rescueRelease('novel_ids=101');
+        }""")
+        page.clock.run_for(3500)
+        assert page.locator('.pixiv-rescue-rescued-title').all_inner_texts() == [title]
+        page.evaluate("window.placeholder.textContent = '已恢复'")
+        page.clock.run_for(500)
+        assert page.locator('#slot').inner_text() == '已恢复'
+        assert page.locator('.pixiv-rescue-rescued-link').count() == 0
+        assert _feed_requests(page, url) == 1
+    finally:
+        page.close()
 
 
 @pytest.mark.parametrize(("http_status", "backoff_ms"), [(200, 15000), (429, 60000)])
